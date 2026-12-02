@@ -135,7 +135,7 @@ I would revisit the decision if measured preprocessing times had a long tail, wh
 
 ## Simulation
 
-The simulation checks every exact value above. Run it from the repo root. If you have no virtualenv with numpy yet, run the first line to create one.
+The simulation checks every exact value above. Run it from the repo root. If you have no virtual environment with numpy yet, run the first line to create one.
 
 ```
 python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt

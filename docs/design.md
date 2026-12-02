@@ -1,8 +1,8 @@
 # Memory service design
 
-The service turns each user's source items into atomic and summary memories. Postgres 16 holds all state with `fsync` and `synchronous_commit` left on, so a commit is on disk before it returns. `POSTGRES_INITDB_ARGS` in `docker-compose.yml` and `scripts/test-db.sh` sets C collation, so text compares in byte order. Under `en_US.utf8`, comparing IDs in some writing systems takes time quadratic in their length. The setting applies only when initdb creates the data volume.
+The service turns each user's source items into atomic and summary memories. Postgres 16 holds all state with `fsync` and `synchronous_commit` left on, so a commit is on disk before it returns. `POSTGRES_INITDB_ARGS` in `docker-compose.yml` and `scripts/test-db.sh` sets C collation, so text compares in byte order. I set it because under `en_US.utf8`, comparing IDs in some writing systems takes time quadratic in their length. The setting applies only when initdb creates the data volume.
 
-One Python 3.12 asyncio process serves HTTP on port 8080 and runs up to `SIDECAR_MAX_INFLIGHT` sidecar jobs, 20 by default. The [README](../README.md) has the summary and the decisions table, and [verification.md](verification.md) records what was run and measured.
+One Python 3.12 asyncio process serves HTTP on port 8080 and runs up to `SIDECAR_MAX_INFLIGHT` sidecar jobs, 20 by default. The [README](../README.md) has the summary and the reason for each decision, and [verification.md](verification.md) records what I ran and measured.
 
 ## Data model and lineage
 
@@ -51,7 +51,7 @@ The tombstone is `items.forgotten_version`. Only a restore clears it, and item r
 3. A forgotten row under `permanent`: ignore. Under `newer_version_restores`, clear the tombstone and apply if `version > forgotten_version`.
 4. Otherwise: apply.
 
-`takehome.json` declares `permanent`. A reconnect backfill of a forgotten item stops at step 2 when it replays the same version, and at step 3 when it carries a newer one.
+I declared `permanent` in `takehome.json`. A reconnect backfill of a forgotten item stops at step 2 when it replays the same version, and at step 3 when it carries a newer one.
 
 ## The read rule
 
@@ -152,15 +152,11 @@ A mark during the job changes `gen`, so the row stays and the topic runs again. 
 
 ### Retries and timeouts
 
-| Failure | Outcome |
-| --- | --- |
-| 429, any 5xx, connection error, 30 s timeout, malformed 200 body | Retry |
-| Unexpected exception, such as a Postgres error | Retry, log the traceback |
-| Any other status, such as 400 | Log and drop the job |
+A job retries on a 429, any 5xx, a connection error, a 30 s timeout, a malformed 200 body, or an unexpected exception such as a Postgres error, whose traceback it logs. On any other status, such as 400, it logs the status and drops the job.
 
 A retry gives back its slot, sleeps 50 ms doubling up to 2 s, times a random factor from 0.5 to 1.5, and goes to the front of its queue. Retries have no limit. A dropped job leaves its item pending, or its topic dirty, until the next write to it or the next restart.
 
-The client opens a new TCP connection for each call. [verification.md](verification.md) explains why.
+The client opens a new TCP connection for each call. [verification.md](verification.md#h1-why-a-sidecar-call-took-166-ms) shows why.
 
 ## Scheduling under the rate limit
 
@@ -184,7 +180,7 @@ No slot idles while any lane has work. `bulk` keeps two turns in six while live 
 
 ### How long a live event waits
 
-An event that makes its queue non-empty waits for the first turn of each queue that did so before it, however many queues wait in `bulk`. The earlier rule kept every queue of 32 items or fewer in `live`, so a minute into a wide ingest at 200 events/s a lone event waited a round of about 1,400 queues: 11.4 s at p95, against 0.26 s now. Two cases are still slow:
+An event that makes its queue non-empty waits for the first turn of each queue that did so before it, however many queues wait in `bulk`. My earlier rule kept every queue of 32 items or fewer in `live`. A minute into a wide ingest at 200 events/s, a lone event then waited a round of about 1,400 queues, 11.4 s at p95, against 0.26 s now. Two cases are still slow:
 
 - Early in a wide ingest, nearly every event starts a queue, and queues join `live` faster than its three turns in six serve them. At 200 events/s, `live` caught up between 39 and 60 s in.
 - An event that joins a waiting queue runs after the items ahead of it, one per round of `bulk`. At 1,370 events/s, a round took about 15 s.
@@ -193,7 +189,7 @@ An event that makes its queue non-empty waits for the first turn of each queue t
 
 ### Debounce
 
-Every write that can change a topic's visible key set marks the topic, and the scheduler keeps the first and last mark times in memory. The topic is ready at `min(last + 0.5 s, first + 5 s)`, where `first` is the first mark since its last dispatch. A topic never runs twice at once. A mark during a run starts a new timer when the run ends, and a topic whose call failed is ready again after its backoff.
+Every write that can change a topic's visible key set marks the topic. The scheduler keeps the first and last mark times in memory. The topic is ready at `min(last + 0.5 s, first + 5 s)`, where `first` is the first mark since its last dispatch. A topic never runs twice at once. A mark during a run starts a new timer when the run ends, and a topic whose call failed is ready again after its backoff.
 
 ## Read paths
 
