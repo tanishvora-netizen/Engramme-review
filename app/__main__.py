@@ -50,7 +50,7 @@ async def serve(config: Config, stop: asyncio.Event) -> None:
 
 
 async def _run_backend(config: Config, state: AppState) -> None:
-    sidecar = SidecarClient(config.memkit_url)
+    sidecar = SidecarClient(config.memkit_url, config.max_inflight)
     try:
         pool, engine = await _start(config, sidecar, state)
         try:

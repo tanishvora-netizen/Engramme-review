@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import random
 import statistics
@@ -7,7 +8,7 @@ import pytest
 from aiohttp import web
 
 from app.sidecar import InvalidRequestError, RetryableError, SidecarClient, backoff_delay
-from tests.helpers import A, B, C, admin_config, facts
+from tests.helpers import A, B, C, admin_config, admin_reset_stats, admin_stats, facts
 
 
 async def test_extract_and_consolidate(sidecar_url):
@@ -90,6 +91,18 @@ async def test_timeout_is_retryable(sidecar_url):
             await c.extract("x")
     finally:
         await c.close()
+
+
+async def test_keeps_max_inflight_calls_in_flight(sidecar_url):
+    await admin_config(sidecar_url, max_concurrency=1000, latency_min_ms=500, latency_max_ms=500, failure_rate=0.0)
+    await admin_reset_stats(sidecar_url)
+    n = 100
+    c = SidecarClient(sidecar_url, max_inflight=n)
+    try:
+        await asyncio.gather(*(c.extract("x") for _ in range(n)))
+    finally:
+        await c.close()
+    assert (await admin_stats(sidecar_url))["peak_concurrency"] >= n
 
 
 def test_backoff_bounds():

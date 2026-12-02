@@ -10,8 +10,6 @@ import aiohttp
 
 from app.model import Fact
 
-CONNECTION_LIMIT = 64
-
 
 class RetryableError(Exception):
     """429, 503, other 5xx, connection errors, timeouts and malformed 200 bodies."""
@@ -30,8 +28,9 @@ def backoff_delay(attempt: int, rng: random.Random) -> float:
 
 
 class SidecarClient:
-    def __init__(self, base_url: str, timeout_s: float = 30.0):
+    def __init__(self, base_url: str, max_inflight: int = 20, timeout_s: float = 30.0):
         self._base_url = base_url.rstrip("/")
+        self._max_inflight = max_inflight
         self._timeout = aiohttp.ClientTimeout(total=timeout_s)
         self._session: aiohttp.ClientSession | None = None
 
@@ -64,7 +63,7 @@ class SidecarClient:
             # calls average 166 ms instead of 125 ms. A new connection ACKs at once (H1 in
             # docs/verification.md).
             self._session = aiohttp.ClientSession(
-                connector=aiohttp.TCPConnector(limit=CONNECTION_LIMIT, force_close=True), timeout=self._timeout
+                connector=aiohttp.TCPConnector(limit=self._max_inflight, force_close=True), timeout=self._timeout
             )
         try:
             async with self._session.post(self._base_url + path, json=payload) as resp:
