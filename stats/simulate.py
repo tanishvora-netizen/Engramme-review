@@ -32,7 +32,7 @@ def survival(t: float, duplicates: bool) -> float:
     """P(C > t) for one request, for LOW <= t <= HIGH."""
     s = (HIGH - t) / SPAN
     if duplicates and t >= DUPLICATE_AT + LOW:
-        # From 250 ms on, the request is still running only if its duplicate is too.
+        # From 250 ms on, the request is still running exactly when both copies are.
         s *= (DUPLICATE_AT + HIGH - t) / SPAN
     return s
 
@@ -62,7 +62,9 @@ def exact_probabilities() -> tuple[Fraction, Fraction, Fraction]:
     return duplicated, duplicate_first, duplicate_first / duplicated
 
 
-def simulate(n: int, batches: int, rng: np.random.Generator):
+def simulate(
+    n: int, batches: int, rng: np.random.Generator
+) -> tuple[np.ndarray, np.ndarray, int, int]:
     """Per-batch latencies without and with duplicates, from the same original times."""
     latency_no_dup = np.empty(batches)
     latency_dup = np.empty(batches)
@@ -85,9 +87,10 @@ def simulate(n: int, batches: int, rng: np.random.Generator):
 def quantile_ci(samples: np.ndarray) -> tuple[float, float, float]:
     """Sample p95 and a distribution-free 95% interval from order statistics.
 
-    The number of samples at or below the true p95 is Binomial(B, 0.95). The order statistics
-    at ranks B*0.95 -/+ 1.96 * sqrt(B * 0.95 * 0.05), rounded outward, bracket it with about
-    95% probability.
+    The number K of samples at or below the true p95 is Binomial(B, 0.95). With
+    h = 1.96 * sqrt(B * 0.95 * 0.05), the order statistics at ranks floor(0.95B - h) and
+    ceil(0.95B + h) + 1 contain the true p95 exactly when floor(0.95B - h) <= K <= ceil(0.95B + h),
+    which has probability slightly above 95%.
     """
     x = np.sort(samples)
     b = len(x)

@@ -1,6 +1,6 @@
 # Part 2: statistics
 
-Each answer below comes from an exact derivation. [`stats/simulate.py`](stats/simulate.py) computes every answer exactly and checks it with a Monte Carlo simulation. All times are in milliseconds.
+Each answer below comes from a closed-form derivation. [`stats/simulate.py`](stats/simulate.py) computes every answer to machine precision and checks it with a Monte Carlo simulation. All times are in milliseconds.
 
 ## Answers
 
@@ -26,13 +26,13 @@ The original preprocessing run of request $i$ takes $T_i \sim \mathrm{Uniform}(5
 
 $$L = \max_i C_i + 1000.$$
 
-The $C_i$ are independent and identically distributed. The slowest one is done by time $t$ only when every one is done by $t$, so
+The $C_i$ are independent and identically distributed. The slowest one is done by time $t$ exactly when every one is done by $t$, so
 
 $$P(\max_i C_i \le t) = P(C \le t)^n = \bigl(1 - S(t)\bigr)^n,$$
 
-where $S(t) = P(C > t)$ is the chance that one request is still preprocessing at time $t$. The p95 of $L$ is 1000 plus the $t$ that makes this equal 0.95:
+where $S(t) = P(C > t)$ is the chance that one request is still preprocessing at time $t$. Call $t_{95}$ the time that makes this equal 0.95. The p95 batch latency is $1000 + t_{95}$, and $t_{95}$ solves
 
-$$S(t) = 1 - 0.95^{1/n}.$$
+$$S(t_{95}) = 1 - 0.95^{1/n}.$$
 
 Call the right side $s$. For 100 requests, $s = 5.128014 \times 10^{-4}$. For 10,000 requests, $s = 5.129316 \times 10^{-6}$.
 
@@ -44,7 +44,7 @@ $$P(\max_i T_i \le t) = \left(\frac{t - 50}{350}\right)^n, \qquad 50 \le t \le 4
 
 and $P(L \le x) = \bigl((x - 1050)/350\bigr)^n$ for $1050 \le x \le 1400$. Setting it to 0.95 gives
 
-$$\text{p95} = 1050 + 350 \cdot 0.95^{1/n}.$$
+$$t_{95} = 50 + 350 \cdot 0.95^{1/n}, \qquad \text{p95} = 1000 + t_{95} = 1050 + 350 \cdot 0.95^{1/n}.$$
 
 For 100 requests, $0.95^{1/100} = 0.99948720$, so the p95 batch latency is 1399.821 ms (1399.820520).
 
@@ -59,15 +59,15 @@ C = \begin{cases} T & \text{if } T \le 200, \\ \min(T,\ 200 + D) & \text{if } T 
 The later start means that no duplicate finishes before 250 ms. The survival function therefore has two pieces.
 
 - Before 250 ms, no duplicate can have finished, so a request is still running exactly when its original is. $S(t) = (400 - t)/350$.
-- From 250 ms to 400 ms, a request is still running only if both copies are. $T$ and $D$ are independent, so $S(t) = \dfrac{400 - t}{350} \cdot \dfrac{600 - t}{350}$.
+- From 250 ms to 400 ms, a request is still running exactly when both copies are. $T$ and $D$ are independent, so $S(t) = \frac{400 - t}{350} \cdot \frac{600 - t}{350}$.
 
 ### New p95 and improvement
 
-$S(250) = 3/7$, far above $s$, so the p95 lies in the second piece. Write $u = 400 - t$ for the gap between $t$ and the 400 ms ceiling, the longest any copy can run. The equation $S(t) = s$ becomes $u(u + 200) = 350^2 s$, a quadratic with the positive root
+$S(250) = 3/7$, far above $s$, so $t_{95}$ lies in the second piece. Call 400 ms the ceiling. It is the latest time an original can finish, and so the latest any request completes. Write $u = 400 - t_{95}$ for the gap between $t_{95}$ and the ceiling. The equation $S(t_{95}) = s$ becomes $u(u + 200) = 350^2 s$, a quadratic with the positive root
 
 $$u = \sqrt{100^2 + 350^2 s} - 100.$$
 
-For 100 requests, $u = 0.313599$ ms. The p95 with duplicates is $1400 - u$, which is 1399.686 ms (1399.686401). Level 1 has $u = 350 s = 0.179480$ ms, so duplicates improve the p95 by 0.134 ms (0.134119).
+For 100 requests, $u = 0.313599$ ms. The p95 with duplicates is $1000 + t_{95} = 1400 - u$, which is 1399.686 ms (1399.686401). Level 1 has $u = 350 s = 0.179480$ ms, so duplicates improve the p95 by 0.134 ms (0.134119).
 
 ### Percentages
 
@@ -101,19 +101,19 @@ The same equations with $s = 5.129316 \times 10^{-6}$ give the following results
 
 ### The percentages do not change
 
-Each percentage is a probability about one request. It depends on $T$, $D$ and the 200 ms launch time, and not on how many other requests share the batch. The simulation below measures the same three values at both batch sizes.
+Each percentage is a probability about one request. It depends on $T$, $D$, and the 200 ms launch time, and not on how many other requests share the batch. The simulation below measures the same three values at both batch sizes.
 
 ### Batch size and the benefit
 
-For small $s$, $(1 - S)^n \approx e^{-nS}$, so the p95 is where $n \cdot S(t) = -\ln 0.95 = 0.0513$. At the p95, the expected number of requests still running is 0.0513. As $n$ grows, that point moves toward the 400 ms ceiling.
+For small $S$, $(1 - S)^n \approx e^{-nS}$, so $t_{95}$ is where $n \cdot S(t_{95}) = -\ln 0.95 = 0.0513$. At time $t_{95}$, the expected number of requests still preprocessing is 0.0513. As $n$ grows, $t_{95}$ moves toward the ceiling.
 
-Near 400 ms, a request is still running only if its duplicate is too. A duplicate is still running at 400 ms with probability $P(D > 200) = 4/7$. Duplicates therefore multiply the tail near the ceiling by 4/7, and the p95's gap to 400 ms grows by 7/4.
+Near 400 ms, a request is still running exactly when both copies are. A duplicate is still running at 400 ms with probability $P(D > 200) = 4/7$, so near 400 ms the duplicate finishes first 3/7 of the time. Duplicates therefore multiply the tail near the ceiling by 4/7, and the gap $u$ between $t_{95}$ and the ceiling grows by a factor of 7/4.
 
 - Without duplicates, the gap is $350 \cdot 0.0513 / n = 17.95/n$ ms.
-- With duplicates, the gap is $\tfrac{7}{4} \cdot 17.95/n = 31.42/n$ ms.
+- With duplicates, the gap is $(7/4) \cdot 17.95/n = 31.42/n$ ms.
 - The gain is the difference, $13.46/n$ ms.
 
-A bigger batch almost always contains a request whose original and duplicate are both slow, so the batch still waits until close to 400 ms. Duplicates change only how close, and that distance shrinks as $1/n$. The script's exact values show the trend.
+A bigger batch has more originals that finish close to 400 ms. Each of those keeps its request running that long whenever its duplicate takes more than 200 ms, which has probability 4/7. So with or without duplicates, the batch waits until close to 400 ms. Duplicates change only how close, and that distance shrinks as $1/n$. The script's exact values show the trend.
 
 | Requests per batch | p95 without duplicates | p95 with duplicates | Gain |
 | ---: | ---: | ---: | ---: |
@@ -129,26 +129,27 @@ I would not implement duplicates for this workload.
 
 - The gain is 0.134 ms on a 1,400 ms batch at 100 requests, which is 0.0096%. At 10,000 requests it is 0.001 ms.
 - Duplicates start a second preprocessing run for 57.143% of requests. The model treats that CPU as free. On real hardware the duplicates share cores with the originals. A slowdown of 0.134 ms on the slowest original, 0.034% of a 400 ms run, cancels the whole gain at 100 requests.
-- The 400 ms ceiling already bounds the tail. A duplicate launched at 200 ms cannot finish before 250 ms, and it finishes first for only 16.071% of the requests that get one.
+- Near 400 ms the duplicate finishes first 3/7 of the time, which stretches the gap between $t_{95}$ and the ceiling by a factor of 7/4. That gap is only $17.95/n$ ms without duplicates, which is 0.180 ms at 100 requests.
 
 I would revisit the decision if measured preprocessing times had a long tail, where a request still running at 200 ms often runs for seconds. A fresh copy would then cut the batch's wait by far more than a fraction of a millisecond.
 
 ## Simulation
 
-The simulation checks every exact value above. Run it from the repo root with the dev virtualenv, which has numpy:
+The simulation checks every exact value above. Run it from the repo root. If you have no virtualenv with numpy yet, run the first line to create one.
 
 ```
+python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 .venv/bin/python stats/simulate.py --batches 100000 --seed 2026
 ```
 
-Those are the defaults, so `.venv/bin/python stats/simulate.py` runs the same thing. It takes 16.8 s on a 4-core Linux container with Python 3.13 and numpy 2.5.5. The 10,000-request batches take almost all of that time.
+Those are the defaults, so `.venv/bin/python stats/simulate.py` runs the same thing. It takes about 17 s on a 4-core Linux container with Python 3.13 and numpy 2.5.5. The 10,000-request batches take almost all of that time.
 
 ### Method
 
 - For each batch, the script draws $n$ original times $T$ and $n$ duplicate durations $D$ from numpy's default generator (PCG64), seeded with `--seed`. It forms $C$ as in the model and records $\max T + 1000$ and $\max C + 1000$. Both latencies use the same draws of $T$.
 - It simulates one million requests at a time, so memory stays under 100 MB at either batch size.
 - The p95 estimate is the $\lceil 0.95 B \rceil$-th smallest of the $B$ batch latencies.
-- The 95% confidence interval is the distribution-free order-statistic interval. The number of batch latencies at or below the true p95 is $\mathrm{Binomial}(B, 0.95)$. The order statistics at ranks $0.95 B \mp 1.96 \sqrt{B \cdot 0.95 \cdot 0.05}$, rounded outward, bracket the true p95 with about 95% probability. The normal approximation to the binomial is accurate here because $B \cdot 0.95 \cdot 0.05 = 4{,}750$.
+- The 95% confidence interval is the distribution-free order-statistic interval. Let $K \sim \mathrm{Binomial}(B, 0.95)$ be the number of batch latencies at or below the true p95, and let $h = 1.96 \sqrt{B \cdot 0.95 \cdot 0.05}$. The interval runs from the order statistic at rank $\lfloor 0.95 B - h \rfloor$ to the one at rank $\lceil 0.95 B + h \rceil + 1$. It contains the true p95 exactly when $\lfloor 0.95 B - h \rfloor \le K \le \lceil 0.95 B + h \rceil$, which has probability slightly above 95% under the normal approximation to the binomial. That approximation is accurate here because $B \cdot 0.95 \cdot 0.05 = 4{,}750$.
 - The gain range comes from the two p95 intervals. Its low end is the no-duplicate interval's low end minus the duplicate interval's high end. Its high end is the no-duplicate high end minus the duplicate low end. The range holds whenever both p95 intervals hold, so with probability at least 90%.
 - Each percentage is a count over the denominator printed next to it. Its 95% interval is $\hat p \pm 1.96 \sqrt{\hat p (1 - \hat p)/m}$, where $m$ is that denominator.
 
@@ -194,5 +195,5 @@ Simulation, seed 2026
     duplicate first     16.0704%  [16.0674%, 16.0734%]            16.0714%  of 571,419,913 originals with a duplicate
     * holds whenever both p95 CIs hold, so with probability at least 90%
     exact p95s and shares inside their 95% CIs: yes
-Run time 16.8 s
+Run time 17.1 s
 ```
