@@ -4,7 +4,7 @@ import logging
 import pytest
 from memkit import core
 
-from app.engine import WARN_AFTER_FAILURES, Engine
+from app.engine import OUTAGE_AFTER_FAILURES, STUCK_AFTER_ERRORS, Engine
 from app.model import Fact
 from app.scheduler import Scheduler
 from app.sidecar import InvalidRequestError, RetryableError, SidecarClient
@@ -244,7 +244,7 @@ def warnings_in(caplog) -> list[str]:
 async def test_each_sidecar_outage_warns_once_and_once_on_recovery(store, caplog, monkeypatch):
     monkeypatch.setattr("app.engine.backoff_delay", lambda attempt, rng: 0.0)
     items = make_items(seed=8, users=2, per_user=15)
-    n = WARN_AFTER_FAILURES
+    n = OUTAGE_AFTER_FAILURES
     sidecar = ScriptedSidecar(("F" * (n - 1) + "S") * 20 + "F" * 5 * n + "S" * 5 + "F" * 5 * n)
     engine = Engine(store, sidecar, Scheduler())
     with caplog.at_level(logging.WARNING, logger="app.engine"):
@@ -262,7 +262,7 @@ async def test_each_sidecar_outage_warns_once_and_once_on_recovery(store, caplog
 async def test_a_job_failing_outside_the_sidecar_is_stuck_not_an_outage(store, caplog, monkeypatch):
     monkeypatch.setattr("app.engine.backoff_delay", lambda attempt, rng: 0.0)
     items = make_items(seed=9, users=1, per_user=5)
-    stuck, fails = next(iter(items)), 3 * WARN_AFTER_FAILURES
+    stuck, fails = next(iter(items)), 3 * STUCK_AFTER_ERRORS
     commit = store.commit_extraction
 
     async def failing_commit(key, *args):

@@ -16,7 +16,8 @@ from app.store import Store
 
 log = logging.getLogger(__name__)
 
-WARN_AFTER_FAILURES = 8
+OUTAGE_AFTER_FAILURES = 8
+STUCK_AFTER_ERRORS = 8
 
 
 class Engine:
@@ -119,12 +120,12 @@ class Engine:
 
     def _sidecar_failed(self) -> None:
         self._sidecar_failures += 1
-        if self._sidecar_failures == WARN_AFTER_FAILURES:
+        if self._sidecar_failures == OUTAGE_AFTER_FAILURES:
             log.warning("%d sidecar calls in a row have failed; it may be down. Still retrying, with no more"
                         " warnings until it answers", self._sidecar_failures)
 
     def _sidecar_answered(self) -> None:
-        if self._sidecar_failures >= WARN_AFTER_FAILURES:
+        if self._sidecar_failures >= OUTAGE_AFTER_FAILURES:
             log.warning("the sidecar is answering again, after %d failed calls in a row", self._sidecar_failures)
         self._sidecar_failures = 0
 
@@ -144,7 +145,7 @@ class Engine:
         except Exception as exc:
             log.exception("%s failed unexpectedly; will retry", job)
             errors = self._errors[job] = self._errors.get(job, 0) + 1
-            if errors == WARN_AFTER_FAILURES:
+            if errors == STUCK_AFTER_ERRORS:
                 log.warning("%s keeps failing: %d errors outside the sidecar since it last succeeded, the last a %s;"
                             " still retrying", job, errors, type(exc).__name__)
             return True
