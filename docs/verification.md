@@ -11,20 +11,27 @@ connection for each call, as [H1](#h1-why-a-sidecar-call-took-166-ms) explains. 
 changed the scheduler's lane cycle, as [the scheduler change](#the-scheduler-change-before-and-after)
 explains. Run 8 came after the first change, and run 9 after the second.
 
-[The final run](#final-run-on-the-submitted-code) used the submitted code on a new database
-volume. It repeats the harness, the heavier crash test and a shorter load test, and it measures
-live events during a wide ingest, where they miss the 5 s target.
+Every run before [the final run on the submitted code](#final-run-on-the-submitted-code) used
+the previous lane rule, which kept a user and source queue in `live` while it held 32 items or
+fewer. The last of those runs, [the final run with the previous lane
+rule](#final-run-with-the-previous-lane-rule), measured live events during a wide ingest, where
+they missed the 5 s target. The submitted code keeps a queue in `live` only until its first
+turn. Its final run, on a new database volume, repeats the harness, the heavier crash test,
+those live-event measurements, and the full load test.
 
 ## Every harness run passed
 
-All 56 scenario runs in 7 full runs of all 8 scenarios passed. Runs 8 and 9 came after the
-performance changes, and run 10, in the final run, on the submitted code. The 3 extra `crash`
-runs, the 1 `basic` run from an empty database, and the 5 runs of a heavier crash test passed
-too. The harness reported no failures, so no run needed a fix.
+All 72 scenario runs in 9 full runs of all 8 scenarios passed. Runs 8 and 9 came after the
+performance changes, run 10 in the final run with the previous lane rule, and run 11 in the
+final run on the submitted code. The 3 extra `crash` runs, the 1 `basic` run from an empty
+database, and the 6 runs of a heavier crash test passed too. The harness reported no failures,
+so no run needed a fix.
 
-The sidecar never returned a 429 in any run, because the service keeps at most 20 calls in
-flight. That held after the H1 and scheduler changes too, in runs 8 and 9 and in every load-test
-run below.
+The service keeps at most 20 calls in flight, and the sidecar returned no 429 in any harness
+run or in any load-test run with the previous lane rule. On the submitted code, the 60 s load
+test got one 429 in about 124,000 calls, and the full load test got four in about 240,000. The
+service retried each. [The 60 s load test on the submitted
+code](#the-60-s-load-test-on-the-submitted-code) gives the likely cause.
 
 Every run started the stack the way `docker compose up` starts it from the repo root, with no
 other setup. Runs 1 to 6 used `docker compose up -d`. Run 7 used an attached `docker compose up`
@@ -250,30 +257,34 @@ The take-home sets these targets for 200,000 items across 500 users on a laptop:
 - The service converges within 10 s plus 1 s per 100 events, counted from the last
   acknowledgement. This is the harness's deadline.
 
-**Every target was met in one full run of 200,000 items across 500 users**, with seed 2026 and
-the app code right after the scheduler change, the second performance change. The run before
-the scheduler change, with only the sidecar connection fix, also met every target. It is the
-"before" column in [the scheduler change](#the-scheduler-change-before-and-after). App changes
-made after these runs, such as the ID checks and the sidecar outage warnings, were load-tested
-only in the shorter [final run](#final-run-on-the-submitted-code).
+**Every target was met in the full run of 200,000 items across 500 users on the submitted
+code**, with seed 2026, in [the final run](#the-full-load-test-on-the-submitted-code). Two
+earlier full runs with the same seed used the previous lane rule and also met every target. One
+came before the lane cycle change and one after it. They are the "before" and "after" columns
+of [the scheduler change](#the-scheduler-change-before-and-after). The table compares the final
+run with the second of them. Unless they say otherwise, the subsections after the table describe
+that second run.
 
-These runs measured live events only beside a concentrated backfill. During a wide ingest at
-the floor's 200 events/s, live events miss the 5 s target, as
-[Live events during a wide ingest](#live-events-during-a-wide-ingest) shows.
+These full runs measured live events only beside a concentrated backfill. During a wide ingest,
+live events on the submitted code miss the 5 s target for the first 30 to 60 s, and when several
+pile up in one queue, as [Live events during a wide ingest](#live-events-during-a-wide-ingest)
+shows.
 
-| Target | Floor | Measured | What limits it |
-| --- | --- | --- | --- |
-| Ingest, acknowledged events/s | 200 | **1,725/s** for the main 180,000 (10 s windows 1,680 to 1,791), and 1,472/s for the 20,000 backfill | The app's one Python process, which used 87% to 102% of one core while ingesting |
-| Recall p95 (p99), whole run, 34,361 samples | 150 ms | **44.8 ms** (60.3 ms) | Each recall loads all of the user's memories, about 380. The rest is queueing in the event loop and Postgres, which also serve the convergence polling |
-| Recall p95 (p99), worst window, the backfill sends | 150 ms | 74.8 ms (185.8 ms) | Unexplained. The recall section below has the details |
-| Recall p95 (p99) while the 180,000 were sent | 150 ms | 20.4 ms (39.9 ms) | As for the whole run. Users were still small, because extraction lags ingest |
-| Live event recallable during the 20,000-item backfill, p95 of 20 | 5 s | **0.73 s** (p50 0.36 s, max 0.94 s) | One sidecar call. For the backfill's own user, a hypothesis: also its commit waiting on that user's lock. The 0.25 s polling step rounds both up to the next poll |
-| Converged after the main 180,000 events | 1,810 s | **1,461 s** (extraction drained at 1,428 s) | Sidecar slots. They completed 139 calls/s, and consolidation took 15.9% of them |
-| Converged after the backfill (20,020 events) | 210 s | **139 s** (drained at 139 s) | Sidecar slots, nearly all spent on extraction at 141 items/s |
+| Target | Floor | Submitted code | Previous lane rule | What limits it |
+| --- | --- | --- | --- | --- |
+| Ingest, acknowledged events/s | 200 | **1,465/s** for the main 180,000 (10 s windows 1,414 to 1,531), and 1,343/s for the 20,000 backfill | 1,725/s (10 s windows 1,680 to 1,791), and 1,472/s | The app's one Python process. In the earlier run it used 87% to 102% of one core while ingesting |
+| Recall p95 (p99), whole run | 150 ms | **53.0 ms** (78.8 ms), 36,204 samples | 44.8 ms (60.3 ms), 34,361 samples | Each recall loads all of the user's memories, about 380. The rest is queueing in the event loop and Postgres, which also serve the convergence polling |
+| Recall p95 (p99), worst window, the backfill sends | 150 ms | 83.4 ms (117.5 ms) | 74.8 ms (185.8 ms) | Unexplained. The recall section below has the details |
+| Recall p95 (p99) while the 180,000 were sent | 150 ms | 23.0 ms (31.5 ms) | 20.4 ms (39.9 ms) | As for the whole run. Users were still small, because extraction lags ingest |
+| Live event recallable during the 20,000-item backfill, p95 of 20 | 5 s | **0.98 s** (p50 0.66 s, max 0.99 s) | 0.73 s (p50 0.36 s, max 0.94 s) | One sidecar call. For the backfill's own user, a hypothesis: also its commit waiting on that user's lock. The 0.25 s polling step rounds both up to the next poll |
+| Converged after the main 180,000 events | 1,810 s | **1,529 s** (extraction drained at 1,482 s) | 1,461 s (drained at 1,428 s) | Sidecar slots. They completed 135 calls/s in the final run and 139 in the earlier one, and consolidation took 16.2% and 15.9% of them |
+| Converged after the backfill (20,020 events) | 210 s | **144 s** (drained at 144 s) | 139 s (drained at 139 s) | Sidecar slots, nearly all spent on extraction, at 137 and 141 items/s |
 
 The load generator ran on the same machine as the stack, outside Docker, so the numbers include
-its CPU use. The load average was 1.25 at the start, because the harness had just run. The
-database already held 435,574 item rows, 834 MB in all, from earlier runs.
+its CPU use. Before the earlier run, the load average was 1.25, because the harness had just
+run, and the database held 435,574 item rows, 834 MB in all, from earlier runs. Before the
+final run, the database held the rows of run 11 and probe runs 1 to 4, about 175,000 items by
+their event counts.
 
 ### How to reproduce the load test
 
@@ -338,9 +349,10 @@ queue, because each queue is FIFO.
 - **The run started clean.** The script waits until the sidecar sees no calls for 2 s, then
   resets the sidecar's counters. A manual check before the run found no pending item and no
   dirty topic in Postgres.
-- **There is one full run per code version.** Each takes 30 minutes. The two runs with seed
-  2026, before and after the scheduler change, ingested at 1,695/s and 1,725/s. Two calibration
-  runs of 40,000 items with different seeds converged at 364.7 s and 364.5 s.
+- **There is one full run per code version.** Each takes 30 minutes. The three runs with seed
+  2026, before the scheduler change, after it, and on the submitted code, ingested at 1,695/s,
+  1,725/s, and 1,465/s. Two calibration runs of 40,000 items with different seeds converged at
+  364.7 s and 364.5 s.
 
 ### Ingest reached 1,725 events/s, limited by the app's one process
 
@@ -604,10 +616,11 @@ completed calls.
 C1 converged 35 s after extraction drained. At the end, all 5,000 topics need a final rebuild,
 which is about 5,000 calls at 148/s.
 
-## Final run on the submitted code
+## Final run with the previous lane rule
 
-These runs used the submitted code. I stopped the main checkout's stack with `docker compose
-stop`, because both stacks use ports 8080 and 7070, and cloned the repository into a new
+These runs used the code as it was before the lane rule changed. Its scheduler kept a queue in
+`live` while the queue held 32 items or fewer. I stopped the main checkout's stack with `docker
+compose stop`, because both stacks use ports 8080 and 7070, and cloned the repository into a new
 directory. Compose named the project after that directory, so it created a new `db-data` volume
 with the C collation from `docker-compose.yml`:
 
@@ -636,7 +649,7 @@ change into the clone before the second; it touched only `scripts/loadtest.py`, 
 stayed the same. Between those two runs, a 1,000-item check of the new option also ran against
 the clone's stack.
 
-### Run 10, all scenarios on the submitted code
+### Run 10, all scenarios with the previous lane rule
 
 `./starter-kit/harness run --scenario all` passed 8 of 8 scenarios with random seed 748202, in
 61 s.
@@ -652,7 +665,7 @@ the clone's stack.
 | delete | PASS | 5.9s | 264 | ingest 3.1s; deletes and disconnects 0.0s; reconnect and backfill 0.0s | 2520 read probes | 240 / 19 / 0 / 3 / 0 |
 | crash | PASS | 16.2s | 532 | after crashes 0.0s | 4 kills | 223 / 19 / 0 / 5 / 0 |
 
-### The heavier crash test on the submitted code
+### The heavier crash test with the previous lane rule
 
 `scripts/crash_stress.py 10` passed. Each restart also requeued 24 dirty topics.
 
@@ -660,10 +673,11 @@ the clone's stack.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 10 | PASS | 29.3s | 7240 | 7.6s | 6 | 1307, 1512, 1572, 1598, 1588, 1482 | 2382 / 30 / 0 / 58 / 0 |
 
-### Live events during a wide ingest
+### Live events during a wide ingest with the previous lane rule
 
-The harness's `backfill` scenario concentrates its load in one user's source. That source's
-queue passes 32 items and moves to `bulk`, so a live event shares `live` with almost nothing.
+The harness's `backfill` scenario concentrates its load in one user's source. Under this rule,
+that source's queue passed 32 items and moved to `bulk`, so a live event shared `live` with
+almost nothing.
 The floor's 200,000 items across 500 users can also arrive spread over every user and source.
 These runs send live probes during such an ingest.
 
@@ -720,10 +734,10 @@ ingest ended. The number of queues grew the same way in all three runs: about 50
 The p95 of 4.31 s in probe run 2 understates the exposure at the floor's rate, because the
 queues were still filling. Probe run 3 shows the steady state at 200 events/s, and probe run 1
 what the harness's probe pattern sees.
-[The design](design.md#how-long-a-live-event-waits) explains the mechanism and sketches a fix,
-which is not implemented.
+The submitted code's lane rule came out of these runs. [The final run on the submitted
+code](#live-events-during-a-wide-ingest) repeats them.
 
-### Load test with a 60 s main ingest
+### The 60 s load test with the previous lane rule
 
 `loadtest.py --duration-s 60 --probes-during-main --seed 47` ran the full pipeline: the main
 ingest for 60 s at full speed, its drain, the 20,000-item backfill with its probes, and the
@@ -753,15 +767,218 @@ checks. It also sent probe run 4 during the main ingest. Its verdict failed only
 | Sidecar | 106,318 extractions, one per item, 19,559 consolidations, 2,640 injected 503s, no 429 |
 | Checks | Exact-fact recall in the top 5 for 200 of 200 users. The backfill user, with 20,195 items and 420 memories, had a recall p50 of 580 ms and a list of 734 ms, close to the full run above |
 
+## Final run on the submitted code
+
+The submitted code changes the scheduler's lane rule. A user and source queue now sits in `live`
+only until its first turn after it becomes non-empty. If it still holds items after that turn,
+it waits in `bulk` until it empties. Every earlier run used the previous rule, which kept a
+queue in `live` while it held 32 items or fewer. [The
+design](design.md#how-long-a-live-event-waits) explains both.
+
+I stopped the main checkout's stack with `docker compose stop`, cloned the repository into a new
+directory, and started the clone's stack there. Compose created a new `db-data` volume with the
+C collation:
+
+```console
+$ docker exec r45-clone-db-1 psql -U postgres -At -c "SELECT datname, datcollate, datctype FROM pg_database"
+postgres|C|C.UTF-8
+template1|C|C.UTF-8
+template0|C|C.UTF-8
+```
+
+I ran these commands from the clone's root, in this order, with the README's virtual
+environment. Each load test also wrote its results to a file with `--out`.
+
+```bash
+docker compose up -d --build
+./starter-kit/harness run --scenario all
+.venv/bin/python scripts/loadtest.py --users 500 --items 24000 --backfill-items 0 --rate 200 --probes-during-main --seed 43
+.venv/bin/python scripts/loadtest.py --users 500 --items 24000 --backfill-items 0 --rate 200 --probes-during-main --probe-users 20 --seed 45
+.venv/bin/python scripts/loadtest.py --users 500 --items 24000 --backfill-items 0 --rate 200 --probes-during-main --probe-users 20 --probe-start-s 60 --seed 46
+.venv/bin/python scripts/loadtest.py --duration-s 60 --probes-during-main --seed 47
+.venv/bin/python scripts/loadtest.py --users 500 --items 200000 --concurrency 32 --seed 2026
+.venv/bin/python scripts/crash_stress.py 10
+.venv/bin/python scripts/loadtest.py --users 500 --items 24000 --backfill-items 0 --rate 200 --probes-during-main --probe-users 20 --probe-start-s 20 --seed 48
+docker compose down -v
+```
+
+### Run 11, all scenarios on the submitted code
+
+`./starter-kit/harness run --scenario all` passed 8 of 8 scenarios with random seed 339986, in
+61 s.
+
+| Scenario | Result | Duration | Events | Converged | Other | Sidecar ext / cons / 429 / 503 / 400 |
+| --- | --- | --- | --- | --- | --- | --- |
+| basic | PASS | 1.1s | 45 | after ingest 1.0s | | 45 / 9 / 0 / 1 / 0 |
+| dupes | PASS | 4.2s | 964 | after duplicate deliveries 3.2s | | 320 / 36 / 0 / 7 / 0 |
+| reorder | PASS | 3.0s | 860 | after out-of-order versions 2.1s | | 184 / 25 / 0 / 5 / 0 |
+| cross-source | PASS | 3.4s | 240 | after cross-source ingest 3.1s | 72 facts in several sources | 240 / 18 / 0 / 4 / 0 |
+| edit | PASS | 5.6s | 296 | first versions 3.1s; edits 2.1s | | 275 / 29 / 0 / 8 / 0 |
+| backfill | PASS | 22.2s | 3020 | after backfill 11.0s | **live events recallable, p95 0.32s** | 3020 / 6 / 0 / 69 / 0 |
+| delete | PASS | 5.8s | 267 | ingest 3.1s; deletes and disconnects 0.0s; reconnect and backfill 0.0s | 1964 read probes | 240 / 19 / 0 / 5 / 0 |
+| crash | PASS | 15.3s | 541 | after crashes 0.0s | 4 kills | 221 / 18 / 0 / 3 / 0 |
+
+### The heavier crash test on the submitted code
+
+`scripts/crash_stress.py 10` passed. Each restart also requeued 24 dirty topics.
+
+| Seed | Result | Duration | Events | Converged after crashes | Kills | Pending items recovered at each restart | Sidecar ext / cons / 429 / 503 / 400 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 10 | PASS | 29.7s | 7240 | 6.5s | 6 | 1135, 1418, 1517, 1530, 1510, 1456 | 2434 / 27 / 0 / 55 / 0 |
+
+### Live events during a wide ingest
+
+Probe runs 1 to 4 repeat the runs of [the previous lane
+rule](#live-events-during-a-wide-ingest-with-the-previous-lane-rule), with the same commands and
+seeds. Probe run 5 is new. It sends lone events from 20 s in, to see how long the slow start of
+a wide ingest lasts.
+
+| Probe run | Seed | Main ingest | Probes start | Probe users | p95, previous rule | p50 | p95 | max |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 43 | 200/s for 120 s, 24,000 items | 1 s in | 2, as in the harness | 35.42 s | 1.78 s | **4.83 s** | 5.34 s |
+| 2 | 45 | 200/s for 120 s, 24,000 items | 1 s in | 20, one per probe | 4.31 s | 3.56 s | **14.71 s** | 15.45 s |
+| 3 | 46 | 200/s for 120 s, 24,000 items | 60 s in | 20, one per probe | 11.44 s | 0.26 s | **0.26 s** | 0.26 s |
+| 4 | 47 | 1,370/s for 60 s, 82,230 items | 1 s in | 2, as in the harness | 44.05 s | 60 s or more | **60 s or more** | 60 s or more |
+| 5 | 48 | 200/s for 120 s, 24,000 items | 20 s in | 20, one per probe | not run | 10.16 s | **10.67 s** | 18.52 s |
+
+The load test stops polling a probe after 60 s and records 60 s. In probe run 4, 12 of the 20
+probes were not recallable by then.
+
+Probe runs 1, 2, 3, and 5 held 200 events/s in every 10 s window. Every event got a 200, and
+each run converged 104 to 109 s after the last acknowledgement, against a deadline of 250 s.
+Consolidation took 25% of completed calls. Probe run 4 is the 60 s load test below.
+
+- **Once a wide ingest has run for a minute, a lone event is found on the first poll.** In probe
+  run 3, all 20 probes were found on the first poll after the acknowledgement, 0.25 to 0.26 s.
+  Under the previous rule, 19 of them waited 11.15 to 11.44 s, one round of about 1,400 `live`
+  queues.
+- **The harness's pattern stays under 5 s at 200 events/s.** In probe run 1, each probe user got
+  a probe every second. The waits no longer grew probe by probe. The two users' probes took at
+  most 5.34 s and 4.83 s, against 43.93 s and 35.42 s under the previous rule.
+- **The first 30 to 60 s of a wide ingest are slower than before.** In probe run 2 the wait grew
+  from 0.51 s for the first probe, 1.0 s in, to 6.84 s for the last, 10.6 s in. Under the
+  previous rule it grew from 0.77 s to 4.56 s. In probe run 5, lone events sent 20 to 30 s in
+  waited 9.4 to 10.7 s, and in probe run 3, from 60 s in, 0.26 s. No run sent probes between 30
+  and 60 s in. Nearly every event in the first seconds starts a queue, so queues join `live` at
+  close to 200 per second. Once `bulk` and `consolidate` have work, `live` gets three turns in
+  six, which I estimate at about 70 calls/s. Under the previous rule no queue had passed 32
+  items in this phase, so `bulk` was empty and `live` also took the `bulk` turns.
+- **Three lone probes waited far longer than their neighbours.** In probe run 2, the probes sent
+  9.1 s and 9.6 s in took 14.71 s and 15.45 s, and the two sent after them were found first. In
+  probe run 5, the probe sent 23.0 s in took 18.52 s, against about 10.4 s for the probes around
+  it. In this scheduler, an item is overtaken that way only when its call fails and its emptied
+  queue goes back to the end of `live`. The app logged no warning or error in the whole final
+  run, so the likely cause is the sidecar's injected 503 replies. I did not check this.
+- **An unpaced wide ingest is worse for the harness's pattern.** In probe run 4, at 1,370
+  events/s, the manual loop below counted 1,000 queues with pending items in its first sample
+  and all of them, 1,502, nine seconds later. The first probe waited 11.79 s. Each later probe
+  joined its user's queue while an earlier probe still waited there, so after the queue's first
+  turn it waited in `bulk`, one probe per round. One user's probes were found 12.8, 28.1, 43.2,
+  and 58.9 s into the ingest, and the other's 18.7, 33.9, 49.4, and 64.2 s in, so a round of
+  `bulk` took about 15 s. Under the previous rule the busy queues moved to `bulk` once they
+  passed 32 items, after which `live` held little but the probes' own queues, and the probes
+  waited 44.05 s at p95.
+
+A manual shell loop counted, every 2 s during every probe run, the user and source pairs with
+pending items, the items pending, and the largest queue:
+
+```bash
+docker exec r45-clone-db-1 psql -U postgres -At -c "SELECT count(*), coalesce(sum(n), 0), coalesce(max(n), 0) FROM (SELECT count(*) AS n FROM items WHERE kind = 'upsert' AND forgotten_version IS NULL AND derived_version < version GROUP BY user_id, source_id) q"
+```
+
+Times count from the first sample that found a pending item, so they run about 1 s behind the
+ingest. In probe runs 1, 2, 3, and 5, the count rose to about 420 queues at 6 s, 700 at 13 s,
+and 1,000 at 26 s. It peaked at about 1,220 to 1,250 between 38 and 45 s, and then held at about
+1,040 to 1,090 until the ingest ended with about 8,500 items pending. No queue held more than 19
+items. Under the previous rule the count reached about 1,440 at 80 s, with a similar backlog. A
+likely reason for the difference, not checked: a queue that empties is served from `live` as
+soon as it gets an item, so it rarely builds a backlog.
+
+Probe run 1's verdict printed `FAIL  ingest 200 events/s acknowledged (floor 200)`. The run
+paces event i at i / 200 s, so it reaches 200 events/s only when the last acknowledgement
+arrives within about 5 ms of the last event's scheduled send time. Here the 24,000
+acknowledgements spanned 120.0013 s, or 199.998 events/s. The other paced runs here and under
+the previous rule spanned 119.9987 to 119.9998 s. Every full 10 s window held 200 to 202
+events/s. The unpaced runs below measure the ingest floor.
+
+### The 60 s load test on the submitted code
+
+`loadtest.py --duration-s 60 --probes-during-main --seed 47` ran the full pipeline, as in [the
+previous lane rule's run](#the-60-s-load-test-with-the-previous-lane-rule). It also sent probe
+run 4 during the main ingest. Its verdict failed only on that line:
+
+```text
+[floor] PASS  ingest 1369 events/s acknowledged (floor 200)
+[floor] PASS  recall p95 56.4 ms in the worst window, backfill (whole run 33.7 ms; floor 150 ms)
+[floor] PASS  no write errors (0)
+[floor] PASS  recall errors 0
+[floor] PASS  main ingest converged after 702 s (deadline 832 s)
+[floor] FAIL  live events recallable during the main ingest, p95 60.00 s (floor 5 s)
+[floor] PASS  live events recallable during the backfill, p95 0.75 s (floor 5 s)
+[floor] PASS  backfill converged after 142 s (deadline 210 s)
+```
+
+| Measure | Submitted code | Previous lane rule |
+| --- | --- | --- |
+| Main ingest | 82,230 events in 60.0 s, 1,370/s (10 s windows 1,295 to 1,429) | 86,278 events in 60.0 s, 1,438/s |
+| Main drain | Extraction drained 664 s and converged 702 s after the last acknowledgement, deadline 832 s. 137 completed calls/s, 18.9% of them consolidations | Drained 688 s, converged 729 s, deadline 873 s. 139 calls/s, 18.5% consolidations |
+| Backfill | 20,000 events in 14.7 s, 1,364/s. Drained 140 s and converged 142 s after the last acknowledgement, deadline 210 s | 15.4 s, 1,303/s. Drained 143 s, converged 145 s |
+| Live events during the backfill, p95 of 20 | 0.75 s (p50 0.34 s, max 1.19 s). The backfill's own user 0.62 to 1.19 s, the other user 0.30 to 0.34 s | 0.91 s (p50 0.62 s, max 1.04 s) |
+| Recall p95 (p99), whole run | 33.7 ms (57.5 ms), 18,384 samples | 35.5 ms (58.2 ms) |
+| Recall p95 (p99), main ingest | 26.1 ms (37.9 ms), 1,200 samples | 24.0 ms (44.8 ms) |
+| Recall p95 (p99), backfill sends | 56.4 ms (95.4 ms), 294 samples | 61.2 ms (102.4 ms) |
+| Writes | 102,270 replies, all 200, no retries | 106,318, all 200, no retries |
+| Sidecar | 102,270 extractions, one per item, 19,198 consolidations, 2,485 injected 503s, one 429 | 106,318 extractions, 19,559 consolidations, 2,640 503s, no 429 |
+| Checks | Exact-fact recall in the top 5 for 200 of 200 users. The backfill user, with 20,183 items and 420 memories, had a recall p50 of 617 ms and a list of 722 ms | 200 of 200. Recall p50 580 ms, list 734 ms |
+
+The one 429 is the first in any run recorded here. The service retried it. The dispatcher still
+keeps at most 20 calls in flight, so the likely cause is the one
+[H1](#h1-why-a-sidecar-call-took-166-ms) describes: a new call that reached the sidecar before
+its thread had released the previous call's slot. I did not check this.
+
+### The full load test on the submitted code
+
+`loadtest.py --users 500 --items 200000 --concurrency 32 --seed 2026` passed every check:
+
+```text
+[floor] PASS  ingest 1451 events/s acknowledged (floor 200)
+[floor] PASS  recall p95 83.4 ms in the worst window, backfill (whole run 53.0 ms; floor 150 ms)
+[floor] PASS  no write errors (0)
+[floor] PASS  recall errors 0
+[floor] PASS  main ingest converged after 1529 s (deadline 1810 s)
+[floor] PASS  live events recallable during the backfill, p95 0.98 s (floor 5 s)
+[floor] PASS  backfill converged after 144 s (deadline 210 s)
+```
+
+[Performance floor](#performance-floor) compares its headline numbers with the earlier run on
+the same seed. This table has the rest.
+
+| Measure | Submitted code | Previous lane rule |
+| --- | --- | --- |
+| Main drain | 135.1 completed calls/s, the median of the 60 s windows (129.5 to 142.8), and 113.2 extractions/s. 34,890 consolidations, 16.2% of completed calls | 139.3 calls/s (137.8 to 146.7), 118.1 extractions/s. 34,032 consolidations, 15.9% |
+| Recall p95 (p99), main drain | 52.8 ms (75.0 ms), 30,571 samples | 43.7 ms (57.5 ms), 29,215 samples |
+| Recall p95 (p99), backfill drain | 64.1 ms (130.1 ms), 2,877 samples | 52.9 ms (109.6 ms), 2,788 samples |
+| Live events during the backfill, by user | The backfill's own user 0.67 to 0.99 s, the other user 0.34 to 0.66 s | 0.36 to 0.94 s, and 0.32 to 0.66 s |
+| Writes | 200,020 replies, all 200, no retries | The same |
+| Sidecar | 200,020 extractions, one per item, 34,919 consolidations, 4,665 injected 503s, and four 429s | 200,020, 34,057, 4,780, and no 429 |
+| Checks | Exact-fact recall in the top 5 for 200 of 200 users. The backfill user, with 20,370 items and 421 memories, had a recall p50 of 588 ms and a list of 680 ms | 200 of 200. Recall p50 642 ms, list 740 ms |
+
+This run was slower than the earlier one on most measures, and within the floor on all of them.
+Three things changed between the two runs: the lane rule, the database, and the app changes made
+after the earlier run, such as the ID checks. The database was a new C-collated volume with
+about 175,000 item rows, against 435,574 rows under `en_US.utf8`. I did not measure which change
+caused the difference. The paced probe runs above, on the same stack, drained at 143.1 to 144.5
+completed calls/s, and their counterparts under the previous rule at 142.2 to 144.5.
+
 ## Environment
 
 All runs used one machine with 4 vCPUs of an Intel Xeon at 2.10 GHz, 15 GiB RAM, and no swap. It
 ran Linux 6.18, Docker Engine 29.9.3, and Docker Compose v5.7.1.
 
-Every run before the final run used a database volume created before `docker-compose.yml` set
-the C collation, and a volume keeps the collation it was created with, so those runs compared
-text with the default `en_US.utf8`. The final run used a new volume, whose databases all had
-`datcollate` C.
+Every run before the two final runs used a database volume created before `docker-compose.yml`
+set the C collation, and a volume keeps the collation it was created with, so those runs
+compared text with the default `en_US.utf8`. Each final run used a new volume, whose databases
+all had `datcollate` C.
 
 The machine's network intercepts TLS, so pip inside `docker build` could not verify PyPI. To
 build the images, I pointed the local `python:3.12-slim` tag at the official image with this
