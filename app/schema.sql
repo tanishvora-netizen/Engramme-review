@@ -60,11 +60,15 @@ CREATE TABLE IF NOT EXISTS summaries (
     PRIMARY KEY (user_id, topic)
 );
 
+-- Every dirty mark takes a fresh gen from this one sequence, so a gen is never reused, not
+-- even by a topic whose dirty row was cleared and created again.
+CREATE SEQUENCE IF NOT EXISTS dirty_gen;
+
 -- Topics whose fact set may have changed since their summary was built.
 CREATE TABLE IF NOT EXISTS dirty_topics (
     user_id      text        NOT NULL,
     topic        text        NOT NULL,
-    gen          bigint      NOT NULL,
+    gen          bigint      NOT NULL,                  -- from dirty_gen, new on every mark
     first_marked timestamptz NOT NULL,
     last_marked  timestamptz NOT NULL,
     PRIMARY KEY (user_id, topic)

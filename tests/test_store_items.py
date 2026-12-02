@@ -145,7 +145,7 @@ async def test_dirty_marks_bump_gen_and_keep_first_marked(store, pg):
     first = await pg.fetchrow("SELECT gen, first_marked, last_marked FROM dirty_topics")
     await seed(store, ("u1", "gcal", "i2"), A)                           # a lineage-only change still marks
     second = await pg.fetchrow("SELECT gen, first_marked, last_marked FROM dirty_topics")
-    assert second["gen"] == first["gen"] + 1 and second["first_marked"] == first["first_marked"]
+    assert second["gen"] > first["gen"] and second["first_marked"] == first["first_marked"]
     assert second["last_marked"] > first["last_marked"]
 
 

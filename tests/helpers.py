@@ -6,10 +6,12 @@ from memkit import core
 
 from app.model import Event, Fact, ItemKey, Memory
 
-# Three facts of topic project:atlas.
+# Topic project:atlas and four of its facts.
+ATLAS = "project:atlas"
 A = "Ana is leading the Atlas project."
 B = "Ben joined the Atlas project."
 C = "The Atlas project deadline is March 3."
+D = "The Atlas project budget is 500 dollars."
 
 
 def facts(*texts: str) -> list[Fact]:

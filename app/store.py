@@ -15,6 +15,7 @@ import asyncpg
 from memkit.core import embed
 
 from app.model import (
+    MIN_FACTS,
     Action,
     Event,
     Fact,
@@ -24,6 +25,7 @@ from app.model import (
     atomic_id,
     decide_event,
     diff_facts,
+    summary_id,
 )
 
 
@@ -40,6 +42,13 @@ class ExtractionCommit:
     dirty_topics: frozenset[str]
 
 
+@dataclass(frozen=True)
+class TopicState:
+    facts: tuple[Fact, ...]  # the topic's visible atomics, sorted by fact_key
+    summary_keys: tuple[str, ...] | None  # member_keys of the stored summary; None if there is none
+    gen: int  # the dirty row's gen; 0 if the topic is not dirty
+
+
 _ITEM = "user_id = $1 AND source_id = $2 AND item_id = $3"
 _PENDING = "kind = 'upsert' AND forgotten_version IS NULL AND derived_version < version"
 
@@ -51,41 +60,89 @@ RETURNING true
 """
 
 
-def _atomics_sql(where: str) -> str:
-    """Visible atomics of user $1 (spec, Visibility): an atomic is visible if it has a live
-    backer, and a backer is live unless its source is disconnected. A missing sources row
-    reads as connected. One statement, so a read sees one snapshot."""
-    return f"""
-    WITH live AS (
-        SELECT b.fact_key, b.source_id, b.item_id
-        FROM backers b
-        LEFT JOIN sources s ON s.user_id = b.user_id AND s.source_id = b.source_id
-        WHERE b.user_id = $1 AND s.connected IS NOT FALSE
-    )
+# Visibility (spec, "Visibility (the read rule)"). Each read below is one statement built from
+# these pieces, so it sees one snapshot.
+
+# Live backers of user $1: a backer is live unless its source is disconnected. A missing
+# sources row reads as connected.
+_LIVE = """
+live AS (
+    SELECT b.fact_key, b.source_id, b.item_id
+    FROM backers b
+    LEFT JOIN sources s ON s.user_id = b.user_id AND s.source_id = b.source_id
+    WHERE b.user_id = $1 AND s.connected IS NOT FALSE
+)"""
+
+# Visible atomics of user $1, each with its live backers: an atomic is visible if it has one.
+_VISIBLE = """
+visible AS (
     SELECT a.id, a.topic, a.text, a.fact_key, a.embedding,
-           array_agg(l.source_id ORDER BY l.source_id, l.item_id) AS backer_sources,
-           array_agg(l.item_id ORDER BY l.source_id, l.item_id) AS backer_items
+           array_agg(l.source_id ORDER BY l.source_id, l.item_id) AS item_sources,
+           array_agg(l.item_id ORDER BY l.source_id, l.item_id) AS item_ids
     FROM atomics a
     JOIN live l ON l.fact_key = a.fact_key
-    WHERE a.user_id = $1{where}
+    WHERE a.user_id = $1
     GROUP BY a.user_id, a.fact_key
-    """
+)"""
+
+_ATOMICS = """
+SELECT 'atomic' AS kind, v.id, v.topic, v.text, v.fact_key, v.embedding, v.item_sources, v.item_ids,
+       '{}'::text[] AS members
+FROM visible v"""
+
+# A summary is visible if every one of its member_keys is a visible atomic. Its members are
+# those atomics, and its items are the union of their live backers.
+_SUMMARIES = """
+SELECT 'summary' AS kind, s.id, s.topic, s.text, NULL AS fact_key, s.embedding, u.item_sources, u.item_ids,
+       ARRAY(SELECT v.id FROM visible v WHERE v.fact_key = ANY(s.member_keys) ORDER BY v.id) AS members
+FROM summaries s
+CROSS JOIN LATERAL (
+    SELECT array_agg(b.source_id ORDER BY b.source_id, b.item_id) AS item_sources,
+           array_agg(b.item_id ORDER BY b.source_id, b.item_id) AS item_ids
+    FROM (SELECT DISTINCT l.source_id, l.item_id FROM live l WHERE l.fact_key = ANY(s.member_keys)) b
+) u
+WHERE s.user_id = $1 AND s.member_keys <@ ARRAY(SELECT v.fact_key FROM visible v)"""
+
+_WITH_VISIBLE = f"WITH {_LIVE}, {_VISIBLE}"
+_VISIBLE_MEMORIES = f"{_WITH_VISIBLE} {_ATOMICS} UNION ALL {_SUMMARIES} ORDER BY id"
+_ONE_MEMORY = {  # by ID prefix
+    "mem_a_": f"{_WITH_VISIBLE} {_ATOMICS} WHERE v.id = $2",
+    "mem_s_": f"{_WITH_VISIBLE} {_SUMMARIES} AND s.id = $2",
+}
+
+# Topic $2 of user $1 for consolidation: its visible atomics, its summary's member_keys and
+# its dirty gen.
+_LOAD_TOPIC = f"""
+WITH {_LIVE}
+SELECT coalesce(jsonb_agg(jsonb_build_object('fact_key', a.fact_key, 'topic', a.topic, 'text', a.text)), '[]')
+           AS facts,
+       (SELECT member_keys FROM summaries WHERE user_id = $1 AND topic = $2) AS summary_keys,
+       coalesce((SELECT gen FROM dirty_topics WHERE user_id = $1 AND topic = $2), 0) AS gen
+FROM atomics a
+WHERE a.user_id = $1 AND a.topic = $2 AND EXISTS (SELECT 1 FROM live l WHERE l.fact_key = a.fact_key)
+"""
 
 
-_VISIBLE_ATOMICS = _atomics_sql("") + " ORDER BY a.id"
-_ONE_ATOMIC = _atomics_sql(" AND a.id = $2")
-
-
-def _atomic(row: asyncpg.Record) -> Memory:
+def _memory(row: asyncpg.Record) -> Memory:
     return Memory(
         id=row["id"],
-        kind="atomic",
+        kind=row["kind"],
         topic=row["topic"],
         text=row["text"],
         fact_key=row["fact_key"],
-        items=tuple(zip(row["backer_sources"], row["backer_items"])),
-        members=(),
+        items=tuple(zip(row["item_sources"], row["item_ids"])),
+        members=tuple(row["members"]),
         embedding=tuple(row["embedding"]),
+    )
+
+
+async def _load_topic(conn: asyncpg.Connection | asyncpg.Pool, user_id: str, topic: str) -> TopicState:
+    row = await conn.fetchrow(_LOAD_TOPIC, user_id, topic)
+    summary_keys = row["summary_keys"]
+    return TopicState(
+        facts=tuple(sorted(_load_facts(row["facts"]), key=lambda f: f.fact_key)),
+        summary_keys=None if summary_keys is None else tuple(summary_keys),
+        gen=row["gen"],
     )
 
 
@@ -179,6 +236,39 @@ class Store:
             )
             return ExtractionCommit(applied=True, still_pending=False, dirty_topics=frozenset(dirty))
 
+    async def commit_topic(
+        self, user_id: str, topic: str, gen: int, keys: tuple[str, ...], summary_text: str | None
+    ) -> bool:
+        """Spec, consolidation step 4: apply a consolidation built from the fact keys `keys` only
+        if they are still exactly the topic's visible facts; otherwise discard it (False).
+
+        Below MIN_FACTS the summary is deleted. A None `summary_text` keeps the stored summary,
+        for when the fact set already matches it. The dirty row is cleared only if no mark came
+        after the one with `gen`, so a newer change still gets its own consolidation.
+        """
+        async with self.pool.acquire() as conn, conn.transaction():
+            await _lock_user(conn, user_id)
+            current = await _load_topic(conn, user_id, topic)
+            member_keys = sorted(keys)
+            if [f.fact_key for f in current.facts] != member_keys:
+                return False
+            if len(member_keys) < MIN_FACTS:
+                await conn.execute("DELETE FROM summaries WHERE user_id = $1 AND topic = $2", user_id, topic)
+            elif summary_text is not None:
+                await conn.execute(
+                    """
+                    INSERT INTO summaries (user_id, topic, id, text, embedding, member_keys)
+                    VALUES ($1, $2, $3, $4, $5, $6)
+                    ON CONFLICT (user_id, topic) DO UPDATE
+                    SET text = excluded.text, embedding = excluded.embedding, member_keys = excluded.member_keys
+                    """,
+                    user_id, topic, summary_id(user_id, topic), summary_text, embed(summary_text), member_keys,
+                )
+            await conn.execute(
+                "DELETE FROM dirty_topics WHERE user_id = $1 AND topic = $2 AND gen = $3", user_id, topic, gen
+            )
+            return True
+
     @staticmethod
     async def _apply_facts(
         conn: asyncpg.Connection,
@@ -230,13 +320,13 @@ class Store:
 
     @staticmethod
     async def _mark_dirty(conn: asyncpg.Connection, user_id: str, topics: Iterable[str]) -> None:
-        """Bump gen and last_marked; first_marked is set only when the row is new."""
+        """Give each topic a fresh gen and set last_marked; first_marked is set only when the row is new."""
         await conn.execute(
             """
             INSERT INTO dirty_topics (user_id, topic, gen, first_marked, last_marked)
-            SELECT $1::text, topic, 1, now(), now() FROM unnest($2::text[]) AS topic
+            SELECT $1::text, topic, nextval('dirty_gen'), now(), now() FROM unnest($2::text[]) AS topic
             ON CONFLICT (user_id, topic)
-            DO UPDATE SET gen = dirty_topics.gen + 1, last_marked = excluded.last_marked
+            DO UPDATE SET gen = excluded.gen, last_marked = excluded.last_marked
             """,
             user_id, sorted(set(topics)),
         )
@@ -258,15 +348,20 @@ class Store:
         rows = await self.pool.fetch("SELECT user_id, topic FROM dirty_topics ORDER BY first_marked, user_id, topic")
         return [tuple(r) for r in rows]
 
+    async def load_topic(self, user_id: str, topic: str) -> TopicState:
+        """Spec, consolidation step 1, read as one snapshot."""
+        return await _load_topic(self.pool, user_id, topic)
+
     # --- reads ----------------------------------------------------------------------------------
 
     async def visible_memories(self, user_id: str) -> list[Memory]:
-        """Every visible memory of the user, ordered by id."""
-        return [_atomic(r) for r in await self.pool.fetch(_VISIBLE_ATOMICS, user_id)]
+        """Every visible memory of the user, atomics and summaries, ordered by id."""
+        return [_memory(r) for r in await self.pool.fetch(_VISIBLE_MEMORIES, user_id)]
 
     async def get_memory(self, user_id: str, memory_id: str) -> Memory | None:
         """One memory under the same visibility rule as visible_memories; None if not visible."""
-        if not memory_id.startswith("mem_a_"):
+        sql = _ONE_MEMORY.get(memory_id[:6])
+        if sql is None:
             return None
-        row = await self.pool.fetchrow(_ONE_ATOMIC, user_id, memory_id)
-        return _atomic(row) if row else None
+        row = await self.pool.fetchrow(sql, user_id, memory_id)
+        return _memory(row) if row else None
