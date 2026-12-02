@@ -266,9 +266,9 @@ run with the second of them. Unless they say otherwise, the subsections after th
 that second run.
 
 These full runs measured live events only beside a concentrated backfill. During a wide ingest,
-live events on the submitted code miss the 5 s target for the first 30 to 60 s, and when several
-pile up in one queue, as [Live events during a wide ingest](#live-events-during-a-wide-ingest)
-shows.
+live events on the submitted code miss the 5 s target early on, still 39 s in at 200 events/s,
+and when several pile up in one queue, as [Live events during a wide
+ingest](#live-events-during-a-wide-ingest) shows.
 
 | Target | Floor | Submitted code | Previous lane rule | What limits it |
 | --- | --- | --- | --- | --- |
@@ -294,11 +294,12 @@ docker compose up -d --build
 ```
 
 The script prints each number above and ends with one verdict line per check, marked PASS, FAIL,
-or SKIP. SKIP marks a recall window with too few samples for a p95, outside the send windows; it
-is printed but not gated. The run takes about 30 minutes, almost all of it spent waiting for
-extraction. For a shorter run, `--duration-s N` stops the main ingest after N seconds.
-`--probes-during-main` also sends live probes during the main ingest, and `--rate N` paces that
-ingest. [Live events during a wide ingest](#live-events-during-a-wide-ingest) uses both.
+or SKIP. SKIP marks a check that is printed but not gated: a recall window with too few samples
+for a p95, outside the send windows, or the ingest rate of a run that `--rate` paces. The run
+takes about 30 minutes, almost all of it spent waiting for extraction. For a shorter run,
+`--duration-s N` stops the main ingest after N seconds. `--probes-during-main` also sends live
+probes during the main ingest, and `--rate N` paces that ingest. [Live events during a wide
+ingest](#live-events-during-a-wide-ingest) uses both.
 
 ### What the load test does
 
@@ -780,7 +781,7 @@ directory, and started the clone's stack there. Compose created a new `db-data` 
 C collation:
 
 ```console
-$ docker exec r45-clone-db-1 psql -U postgres -At -c "SELECT datname, datcollate, datctype FROM pg_database"
+$ docker exec <clone>-db-1 psql -U postgres -At -c "SELECT datname, datcollate, datctype FROM pg_database"
 postgres|C|C.UTF-8
 template1|C|C.UTF-8
 template0|C|C.UTF-8
@@ -855,14 +856,17 @@ Consolidation took 25% of completed calls. Probe run 4 is the 60 s load test bel
 - **The harness's pattern stays under 5 s at 200 events/s.** In probe run 1, each probe user got
   a probe every second. The waits no longer grew probe by probe. The two users' probes took at
   most 5.34 s and 4.83 s, against 43.93 s and 35.42 s under the previous rule.
-- **The first 30 to 60 s of a wide ingest are slower than before.** In probe run 2 the wait grew
+- **Early in a wide ingest, a lone event waits up to about 11 s.** In probe run 2 the wait grew
   from 0.51 s for the first probe, 1.0 s in, to 6.84 s for the last, 10.6 s in. Under the
-  previous rule it grew from 0.77 s to 4.56 s. In probe run 5, lone events sent 20 to 30 s in
-  waited 9.4 to 10.7 s, and in probe run 3, from 60 s in, 0.26 s. No run sent probes between 30
-  and 60 s in. Nearly every event in the first seconds starts a queue, so queues join `live` at
-  close to 200 per second. Once `bulk` and `consolidate` have work, `live` gets three turns in
-  six, which I estimate at about 70 calls/s. Under the previous rule no queue had passed 32
-  items in this phase, so `bulk` was empty and `live` also took the `bulk` turns.
+  previous rule, the only earlier run of this phase, it grew from 0.77 s to 4.56 s. In probe run
+  5, lone events sent 20 to 30 s in waited 9.4 to 10.7 s. The last of them, sent 29.6 s in, was
+  found 39.0 s in, so `live` was still behind then. In probe run 3, from 60 s in, lone events
+  waited 0.26 s. No run sent probes between 30 and 60 s in, and the previous rule was not
+  measured between 11 and 60 s in. Nearly every event in the first seconds starts a queue, so
+  queues join `live` at close to 200 per second. Once `bulk` and `consolidate` have work,
+  `live` gets three turns in six, which I estimate at about 70 calls/s. Under the previous rule
+  no queue had passed 32 items in this phase, so `bulk` was empty and `live` also took the
+  `bulk` turns.
 - **Three lone probes waited far longer than their neighbours.** In probe run 2, the probes sent
   9.1 s and 9.6 s in took 14.71 s and 15.45 s, and the two sent after them were found first. In
   probe run 5, the probe sent 23.0 s in took 18.52 s, against about 10.4 s for the probes around
@@ -871,7 +875,7 @@ Consolidation took 25% of completed calls. Probe run 4 is the 60 s load test bel
   run, so the likely cause is the sidecar's injected 503 replies. I did not check this.
 - **An unpaced wide ingest is worse for the harness's pattern.** In probe run 4, at 1,370
   events/s, the manual loop below counted 1,000 queues with pending items in its first sample
-  and all of them, 1,502, nine seconds later. The first probe waited 11.79 s. Each later probe
+  and all of them, 1,502, within 11 s. The first probe waited 11.79 s. Each later probe
   joined its user's queue while an earlier probe still waited there, so after the queue's first
   turn it waited in `bulk`, one probe per round. One user's probes were found 12.8, 28.1, 43.2,
   and 58.9 s into the ingest, and the other's 18.7, 33.9, 49.4, and 64.2 s in, so a round of
@@ -883,23 +887,26 @@ A manual shell loop counted, every 2 s during every probe run, the user and sour
 pending items, the items pending, and the largest queue:
 
 ```bash
-docker exec r45-clone-db-1 psql -U postgres -At -c "SELECT count(*), coalesce(sum(n), 0), coalesce(max(n), 0) FROM (SELECT count(*) AS n FROM items WHERE kind = 'upsert' AND forgotten_version IS NULL AND derived_version < version GROUP BY user_id, source_id) q"
+docker exec <clone>-db-1 psql -U postgres -At -c "SELECT count(*), coalesce(sum(n), 0), coalesce(max(n), 0) FROM (SELECT count(*) AS n FROM items WHERE kind = 'upsert' AND forgotten_version IS NULL AND derived_version < version GROUP BY user_id, source_id) q"
 ```
 
 Times count from the first sample that found a pending item, so they run about 1 s behind the
 ingest. In probe runs 1, 2, 3, and 5, the count rose to about 420 queues at 6 s, 700 at 13 s,
-and 1,000 at 26 s. It peaked at about 1,220 to 1,250 between 38 and 45 s, and then held at about
-1,040 to 1,090 until the ingest ended with about 8,500 items pending. No queue held more than 19
+and 1,000 at 26 s. It peaked at 1,219 to 1,266 between 38 and 43 s, and then held at about
+1,040 to 1,100 until the ingest ended with about 8,500 items pending. No queue held more than 19
 items. Under the previous rule the count reached about 1,440 at 80 s, with a similar backlog. A
 likely reason for the difference, not checked: a queue that empties is served from `live` as
 soon as it gets an item, so it rarely builds a backlog.
 
-Probe run 1's verdict printed `FAIL  ingest 200 events/s acknowledged (floor 200)`. The run
-paces event i at i / 200 s, so it reaches 200 events/s only when the last acknowledgement
-arrives within about 5 ms of the last event's scheduled send time. Here the 24,000
-acknowledgements spanned 120.0013 s, or 199.998 events/s. The other paced runs here and under
-the previous rule spanned 119.9987 to 119.9998 s. Every full 10 s window held 200 to 202
-events/s. The unpaced runs below measure the ingest floor.
+A paced run cannot measure how fast the service ingests. Probe run 1 paces event i at
+i / 200 s, so it reaches 200 events/s only when the last acknowledgement arrives within about
+5 ms of the last event's scheduled send time. Its 24,000 acknowledgements spanned 120.0013 s, or
+199.998 events/s, and its verdict printed `FAIL  ingest 200 events/s acknowledged (floor 200)`.
+The other paced runs here and under the previous rule spanned 119.9987 to 119.9998 s. Every
+full 10 s window held 200 to 202 events/s. The load test now prints that check as SKIP when
+`--rate` is set. Run on probe run 1's saved results, its verdict prints `SKIP  ingest 200
+events/s acknowledged (not gated: paced at 200/s)` and passes. The unpaced runs below measure
+the ingest floor.
 
 ### The 60 s load test on the submitted code
 

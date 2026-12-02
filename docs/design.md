@@ -184,9 +184,9 @@ No slot idles while any lane has work. `bulk` keeps two turns in six while live 
 
 ### How long a live event waits
 
-An event that makes its queue non-empty waits for the first turn of each queue that did so before it, however many queues wait in `bulk`. The earlier rule kept every queue of 32 items or fewer in `live`, so a minute into a wide ingest at 200 events/s a lone live event waited a round of about 1,400 queues: 11.4 s at p95, against 0.26 s now. Two cases are still slow:
+An event that makes its queue non-empty waits for the first turn of each queue that did so before it, however many queues wait in `bulk`. The earlier rule kept every queue of 32 items or fewer in `live`, so a minute into a wide ingest at 200 events/s a lone event waited a round of about 1,400 queues: 11.4 s at p95, against 0.26 s now. Two cases are still slow:
 
-- Early in a wide ingest, nearly every event starts a queue, and queues join `live` faster than its three turns in six serve them. At 200 events/s, `live` took 30 to 60 s to catch up.
+- Early in a wide ingest, nearly every event starts a queue, and queues join `live` faster than its three turns in six serve them. At 200 events/s, `live` caught up between 39 and 60 s in.
 - An event that joins a waiting queue runs after the items ahead of it, one per round of `bulk`. At 1,370 events/s, a round took about 15 s.
 
 [verification.md](verification.md#live-events-during-a-wide-ingest) has the runs.

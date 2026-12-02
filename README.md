@@ -71,7 +71,7 @@ python scripts/loadtest.py --users 500 --items 200000 --concurrency 32
 python scripts/loadtest.py --users 500 --items 24000 --backfill-items 0 --rate 200 --probes-during-main
 ```
 
-Expect the full load test to run for more than 20 minutes. At the sidecar's 125 ms mean latency, 20 slots extract 200,000 items in about 21 minutes. The last command takes about 4 minutes. It measures live events during a wide ingest at 200 events/s, the case in the known limitations.
+Expect the full load test to run for more than 20 minutes. At the sidecar's 125 ms mean latency, 20 slots extract 200,000 items in about 21 minutes. The last command takes about 4 minutes. It measures live events during a wide ingest at 200 events/s, the case in the known limitations. Because `--rate` paces the ingest, that run cannot show how fast the service ingests, so its verdict prints the ingest check as SKIP.
 
 ## Design summary
 
