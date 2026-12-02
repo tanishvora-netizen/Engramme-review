@@ -18,9 +18,11 @@ The run, with fresh user IDs every time:
 4. Checks at full scale: exact-fact recall hits, list pagination cost, the heavy user's reads.
 
 With --probes-during-main, `probes` live events also go out during the main ingest, starting
-`probe_start_s` in, the same way as in step 3. They go to two extra users that get no other
-items, so each probe's (user, source) queue holds only probes. They measure how long a live event
-waits while the ingest is spread over every user and source, not concentrated in one backfill.
+`probe_start_s` in, the same way as in step 3. They go to `probe_users` extra users (two, as in the
+harness) that get no other items, so each probe's (user, source) queue holds only probes. They
+measure how long a live event waits while the ingest is spread over every user and source, not
+concentrated in one backfill. With `--probe-users` equal to `--probes`, every probe has a queue of
+its own, so no probe waits behind an earlier one.
 --rate paces the main ingest at that many events/s; without it the writers send as fast as they
 can.
 
@@ -190,7 +192,7 @@ async def _sample_recall(base_url: str, rate: float, queries: dict[str, list[str
 class Probes:
     """Live probes sent by LoadTest.start_probes. `latencies` fills in as the polls find them."""
 
-    users: tuple[str, str]
+    users: tuple[str, ...]
     events: list[Event] = field(default_factory=list)
     sent: list[tuple[int, str, float, int]] = field(default_factory=list)  # (index, user, acked at, unextracted)
     latencies: dict[int, float] = field(default_factory=dict)  # by probe index
@@ -213,7 +215,7 @@ class LoadTest:
         self.items: dict[str, dict[ItemKey, str]] = {u: {} for u in self.users}
         self.probe_users: list[str] = []
         if args.probes_during_main:
-            self.probe_users = [self.workload.user_id(args.users + i) for i in range(2)]
+            self.probe_users = [self.workload.user_id(args.users + i) for i in range(args.probe_users)]
             self.items.update({u: {} for u in self.probe_users})
         self.expected: dict[str, object] = {}
         self.phases: list[tuple[str, float, float]] = []
@@ -475,8 +477,8 @@ class LoadTest:
         return {"events": n, "seconds": span, "events_per_s": rate, "windows_per_s": windows,
                 "sender_cpu_s": cpu_s}
 
-    async def start_probes(self, writer: Writer, rsession, users: tuple[str, str], amount: int) -> Probes:
-        """Send `probes` live events 0.5 s apart, alternating `users`, each a new gmail item with a
+    async def start_probes(self, writer: Writer, rsession, users: tuple[str, ...], amount: int) -> Probes:
+        """Send `probes` live events 0.5 s apart, to `users` in turn, each a new gmail item with a
         unique fact, as the harness's backfill scenario does. Each is polled with recall from its
         acknowledgement, then every 0.25 s, until its fact shows up. Returns once the last probe is
         sent; the polls go on in `Probes.polls`."""
@@ -502,7 +504,7 @@ class LoadTest:
             probes.latencies[i] = PROBE_TIMEOUT_S
 
         for i in range(self.args.probes):
-            user = users[i % 2]
+            user = users[i % len(users)]
             fact = wl.fact("project", self.rng.choice(PROJECTS), amount=amount + i)
             event = wl.upsert(wl.new_item_key(user, "gmail"), 1, [fact])
             if await writer.send(event):
@@ -673,6 +675,8 @@ def main() -> int:
     parser.add_argument("--probes", type=int, default=20)
     parser.add_argument("--probes-during-main", action="store_true",
                         help="also send the live probes during the main ingest, to two users with no other items")
+    parser.add_argument("--probe-users", type=int, default=2,
+                        help="with --probes-during-main, how many extra users the probes go to in turn")
     parser.add_argument("--probe-start-s", type=float, default=1.0,
                         help="with --probes-during-main, how far into the main ingest the probes start")
     parser.add_argument("--rate", type=float, default=None,
