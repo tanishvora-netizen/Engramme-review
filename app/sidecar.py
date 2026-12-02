@@ -67,20 +67,20 @@ class SidecarClient:
             )
         try:
             async with self._session.post(self._base_url + path, json=payload) as resp:
-                if resp.status == 200:
-                    try:
-                        body = await resp.json(content_type=None)
-                    except ValueError as exc:
-                        raise RetryableError(f"{path}: response is not JSON: {exc}") from exc
-                    if not isinstance(body, dict):
-                        raise RetryableError(f"{path}: response is not a JSON object: {body!r:.200}")
-                    return body
-                detail = f"{path} -> {resp.status}: {await resp.text()}"
-                if resp.status == 429 or resp.status >= 500:
-                    raise RetryableError(detail)
-                raise InvalidRequestError(detail)
+                if resp.status != 200:
+                    detail = f"{path} -> {resp.status}: {await resp.text()}"
+                    if resp.status == 429 or resp.status >= 500:
+                        raise RetryableError(detail)
+                    raise InvalidRequestError(detail)
+                try:
+                    body = await resp.json(content_type=None)
+                except ValueError as exc:
+                    raise RetryableError(f"{path}: response is not JSON: {exc}") from exc
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise RetryableError(f"{path}: {exc!r}") from exc
+        if not isinstance(body, dict):
+            raise RetryableError(f"{path}: response is not a JSON object: {body!r:.200}")
+        return body
 
 
 def _is_fact(m: object) -> bool:

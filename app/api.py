@@ -15,8 +15,6 @@ from app.store import Store
 
 log = logging.getLogger(__name__)
 
-RECALL_K = (10, 1, 100)
-LIST_LIMIT = (500, 1, 1000)
 MAX_BODY_BYTES = 16 * 2**20  # aiohttp's default is 1 MiB, and a 413 would be fatal to the harness
 OK = {"ok": True}
 
@@ -101,14 +99,13 @@ async def _set_connected(request: web.Request, connected: bool) -> web.Response:
 
 
 async def recall(request: web.Request) -> web.Response:
-    """embed() returns unit vectors, or all zeros for a query with no word tokens, which scores 0.0
-    against everything."""
     state = request.app[STATE]
     [user_id] = _path(request, "user_id")
     q = request.query.get("q")
     if q is None:
         raise _bad_request("q is required")
-    k = _int_query(request, "k", *RECALL_K)
+    k = _int_query(request, "k", default=10, lowest=1, highest=100)
+    # A unit vector, or all zeros for a query with no word tokens, which scores 0.0 against everything.
     query = embed(q)
     scored = [(cosine(query, m.embedding), m) for m in await state.store.visible_memories(user_id)]
     scored.sort(key=lambda sm: (-sm[0], sm[1].id))
@@ -118,7 +115,7 @@ async def recall(request: web.Request) -> web.Response:
 async def list_memories(request: web.Request) -> web.Response:
     state = request.app[STATE]
     [user_id] = _path(request, "user_id")
-    limit = _int_query(request, "limit", *LIST_LIMIT)
+    limit = _int_query(request, "limit", default=500, lowest=1, highest=1000)
     cursor = request.query.get("cursor")
     memories = sorted(await state.store.visible_memories(user_id), key=lambda m: m.id)
     if cursor:

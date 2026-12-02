@@ -56,10 +56,9 @@ async def _run_backend(config: Config, state: AppState) -> None:
         pool, store, engine = await _start(config, sidecar)
         state.store, state.engine = store, engine
         try:
-            dispatcher = asyncio.create_task(engine.run())
             state.ready = True
             log.info("ready")
-            await dispatcher
+            await engine.run()
         finally:
             await pool.close()
     finally:
@@ -76,15 +75,14 @@ async def _start(config: Config, sidecar: SidecarClient) -> tuple[asyncpg.Pool, 
             store = Store(pool, config.policy)
             engine = Engine(store, sidecar, Scheduler(), config.max_inflight)
             await engine.recover()
+            return pool, store, engine
         except Exception:
             pool.terminate()
             log.exception("startup failed; retrying in %.0f s", STARTUP_RETRY_S)
             await asyncio.sleep(STARTUP_RETRY_S)
-            continue
         except BaseException:
             pool.terminate()
             raise
-        return pool, store, engine
 
 
 async def _main(config: Config) -> None:
