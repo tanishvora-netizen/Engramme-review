@@ -33,7 +33,7 @@ Wait until the `app` container logs `ready`. Then, in a second terminal, run the
 
 Run it from the repo root because the harness reads `takehome.json` from the current directory, and the `crash` scenario runs `docker compose` there. To run one scenario, pass its name, such as `--scenario basic`. To replay a workload, pass `--seed N`. `./starter-kit/harness list` prints the scenario names.
 
-The app image contains a copy of `takehome.json`. If you change the redelete policy, rebuild the image with `docker compose up --build`.
+Compose mounts `takehome.json` read-only into the `app` container, so the service and the harness read the same file. The service reads the redelete policy once, at start. If you change the policy, restart the service with `docker compose restart app`.
 
 ## Run the tests
 

@@ -35,6 +35,10 @@ services:
     environment:
       DATABASE_URL: postgres://postgres:takehome@db:5432/postgres
       MEMKIT_URL: http://memkit:7070
+    # The service reads its redelete policy from the same file as the harness. load_config looks
+    # for takehome.json in the working directory, /srv. After a policy change, restart the app.
+    volumes:
+      - ./takehome.json:/srv/takehome.json:ro
     depends_on:
       db:
         condition: service_healthy

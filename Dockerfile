@@ -16,8 +16,7 @@ COPY starter-kit ./starter-kit
 RUN pip install ./starter-kit
 
 COPY app ./app
-# The working directory holds takehome.json, where load_config looks for the redelete policy.
-COPY takehome.json ./
+# takehome.json is not in the image. docker-compose.yml mounts it into the working directory.
 
 EXPOSE 8080
 CMD ["python", "-m", "app"]
