@@ -1,49 +1,55 @@
 # Memory service design
 
-The service turns each user's source items into atomic and summary memories, and keeps them correct through edits, deletes, disconnects, and crashes. Postgres 16 holds all state with its default durability settings, so a commit is on disk before it returns. One Python 3.12 asyncio process serves HTTP on port 8080 and runs up to `SIDECAR_MAX_INFLIGHT` sidecar jobs, 20 by default. The [README](../README.md) has the summary and the decisions table, and [verification.md](verification.md) records what was run and measured. Part 2 is in [STATISTICS.md](../STATISTICS.md).
+The service turns each user's source items into atomic and summary memories. Postgres 16 holds all state with `fsync` and `synchronous_commit` left on, so a commit is on disk before it returns. One Python 3.12 asyncio process serves HTTP on port 8080 and runs up to `SIDECAR_MAX_INFLIGHT` sidecar jobs, 20 by default. The [README](../README.md) has the summary and the decisions table, and [verification.md](verification.md) records what was run and measured. Part 2 is in [STATISTICS.md](../STATISTICS.md).
 
 ## Data model and lineage
 
 `app/schema.sql` creates what is missing on every start:
 
 ```sql
-items (user_id, source_id, item_id PRIMARY KEY,
+items (user_id, source_id, item_id,
        version           bigint,  -- newest accepted version
        kind              text,    -- 'upsert' or 'delete'
        content           text,    -- NULL once deleted or forgotten
        forgotten_version bigint,  -- the tombstone, NULL if not forgotten
        derived_version   bigint,  -- version whose facts are applied, 0 if none
-       facts             jsonb,   -- [{fact_key, topic, text}] applied at derived_version
-       seq               bigserial)  -- arrival order
+       facts             jsonb,   -- facts applied at derived_version
+       seq               bigserial,  -- arrival order
+       PRIMARY KEY (user_id, source_id, item_id))
   INDEX items_pending ON (seq)
     WHERE kind = 'upsert' AND forgotten_version IS NULL AND derived_version < version
-sources (user_id, source_id PRIMARY KEY, connected boolean)  -- no row reads as connected
-atomics (user_id, fact_key PRIMARY KEY, id, topic, text, embedding real[])
+sources (user_id, source_id, connected boolean,  -- no row reads as connected
+         PRIMARY KEY (user_id, source_id))
+atomics (user_id, fact_key, id, topic, text, embedding real[],
+         PRIMARY KEY (user_id, fact_key))
   INDEX atomics_id ON (user_id, id)
-backers (user_id, fact_key, source_id, item_id PRIMARY KEY)
+backers (user_id, fact_key, source_id, item_id,
+         PRIMARY KEY (user_id, fact_key, source_id, item_id))
   INDEX backers_item ON (user_id, source_id, item_id)
-summaries (user_id, topic PRIMARY KEY, id, text, embedding real[],
-           member_keys text[] CHECK (cardinality(member_keys) >= 3))  -- sorted
-dirty_topics (user_id, topic PRIMARY KEY, gen bigint, first_marked, last_marked)
+summaries (user_id, topic, id, text, embedding real[],
+           member_keys text[] CHECK (cardinality(member_keys) >= 3),  -- sorted
+           PRIMARY KEY (user_id, topic))
+dirty_topics (user_id, topic, gen bigint, first_marked, last_marked,
+              PRIMARY KEY (user_id, topic))
 SEQUENCE dirty_gen
 ```
 
-Item rows are never deleted. An item is pending, and waits for extraction, while it matches the `items_pending` predicate. A forget leaves `derived_version` alone, so the predicate also tests `forgotten_version IS NULL`.
+An item is pending extraction while it matches the `items_pending` predicate. A forget leaves `derived_version` alone, so the predicate also tests `forgotten_version IS NULL`.
 
-`backers` is the lineage, with one row for each item that currently states a fact. Its primary key finds the items behind a fact, and `backers_item` finds the facts of an item. A summary stores only the `fact_key`s it was built from.
+`backers` is the lineage, with one row for each pair of a fact and an item that currently states it. Its primary key finds the items behind a fact, and `backers_item` finds the facts of an item. A summary stores only the `fact_key`s it was built from.
 
-A memory ID is `mem_a_` or `mem_s_` plus 20 hex digits of SHA-256 over the user and the `fact_key` or topic. Two items that state one fact insert the same atomic, and `ON CONFLICT DO NOTHING` absorbs the race. An atomic keeps its ID while any item backs it, and a summary keeps its ID across rebuilds.
+A memory ID is `mem_a_` or `mem_s_` plus 20 hex digits of SHA-256 over the user and the `fact_key` or topic. When a second item states a fact, `ON CONFLICT DO NOTHING` keeps the existing atomic and its ID. A rebuild upserts the summary on `(user_id, topic)`, so its ID never changes either.
 
 ### Tombstones and the redelete policy
 
-The tombstone is `items.forgotten_version`. Tombstones never expire. `model.decide_event` follows the harness's `Reference.apply_event`:
+The tombstone is `items.forgotten_version`. Only a restore clears it, and item rows are never deleted, so under `permanent` a tombstone lasts forever. `model.decide_event` follows the harness's `Reference.apply_event`:
 
 1. No row: apply.
-2. `version <= row.version`: ignore. Duplicates, stale events, and backfill replays stop here.
+2. `version <= row.version`: ignore. Duplicates and stale events stop here.
 3. A forgotten row under `permanent`: ignore. Under `newer_version_restores`, clear the tombstone and apply if `version > forgotten_version`.
 4. Otherwise: apply.
 
-`takehome.json` declares `permanent`, so a newer upstream edit of a forgotten item stops at step 3.
+`takehome.json` declares `permanent`. A reconnect backfill of a forgotten item stops at step 2 when it replays the same version, and at step 3 when it carries a newer one.
 
 ## The read rule
 
@@ -66,15 +72,15 @@ WHERE s.user_id = $1 AND s.member_keys <@ ARRAY(SELECT fact_key FROM visible)
 ORDER BY id
 ```
 
-An atomic's `lineage.items` are its live backers. A summary's `lineage.memories` are its member atomics, and its `lineage.items` are their distinct live backers, from a `LATERAL` subquery per summary. An atomic that gains or loses a source therefore never needs a `consolidate` call. Each read path is one statement, so under READ COMMITTED it sees one snapshot. Reads take no locks.
+An atomic's `lineage.items` are its live backers. A summary's `lineage.memories` are its member atomics, and its `lineage.items` are their distinct live backers, from a `LATERAL` subquery per summary. Each read path is one statement, so under READ COMMITTED it sees one snapshot. Reads take no locks.
 
 ### Clean reads before cleanup
 
-The rule filters only disconnects, which keep every row for a later connect. An upstream delete or a user forget instead purges, in its own transaction, the item's backers, each atomic left without one, and every summary built from such an atomic. One forget can delete up to five summaries, one for each topic of the item's facts. The filter costs a join on every read, and the purge costs a few deletes per forget.
+The rule filters only disconnects, which keep every row for a later connect. An upstream delete or a user forget instead purges, in the request's transaction, the item's backers, each atomic left without one, and every summary built from such an atomic. One forget can delete up to five summaries, one for each topic of the item's facts. The filter costs a join per read, and the purge a few deletes per forget.
 
 ## Locks
 
-A memory change first takes the user's lock, `pg_advisory_xact_lock(hashtextextended(user_id, 0))`, held until commit or rollback. Memory changes therefore serialize per user and run in parallel across users. Rows in `atomics`, `backers`, `summaries`, and `dirty_topics` change only under that lock. Every transaction takes its locks in one order: the user lock, the item row, then the `sources` row.
+A memory change first takes the user's lock, `pg_advisory_xact_lock(hashtextextended(user_id, 0))`, held until commit or rollback. Rows in `atomics`, `backers`, `summaries`, and `dirty_topics` change only under that lock. Every transaction takes its locks in one order: the user lock, the item row, then the `sources` row.
 
 | Transaction | Locks, in order |
 | --- | --- |
@@ -85,13 +91,13 @@ A memory change first takes the user's lock, `pg_advisory_xact_lock(hashtextexte
 | Extraction commit | User, item row |
 | Consolidation commit | User |
 
-For a new item, the row lock is the insert's unique-index lock, and for a known item it is `SELECT ... FOR UPDATE`. A plain upsert changes no memory, so it skips the user lock, and a backfill's upserts wait only on their own rows. Disconnect and connect never lock item rows, because an upsert holds its item row while it inserts the `sources` row.
+For a new item, the row lock is the insert's unique-index lock, and for a known item it is `SELECT ... FOR UPDATE`. A plain upsert changes no memory, so it skips the user lock. A backfill's upserts therefore wait only on their own item rows, and on the `sources` row while a connect or disconnect of the same source runs. Disconnect and connect never lock item rows, because an upsert holds its item row while it inserts the `sources` row.
 
-Both harness races meet on the item row. A forget that commits before an edit of the same item makes the edit find the tombstone. A forget that commits after the edit tombstones the edit's version, which is never extracted. An edit during an extraction makes the extraction commit discard its result.
+Two races serialize on the item row: an edit and a forget of one item at once, and an edit during the item's extraction. If the forget commits first, the edit finds the tombstone. If the edit commits first, the forget tombstones the edit's version, which is never extracted. In the second race, the extraction commit sees the new version and discards its result.
 
 ## What a 2xx promises
 
-A write handler commits its transaction, queues in memory the work the write left, and only then replies 200. After a crash, the startup scan finds that work in the tables. Only a malformed request gets a 400. An unexpected error is a JSON 500, never a 4xx, because the harness treats a 4xx other than 429 as final.
+A write handler commits its transaction, queues in memory the work the write left, and only then replies 200. After a crash, startup finds that work in the tables. Only a malformed request gets a 400. An unexpected error is a JSON 500, never a 4xx, because the harness treats a 4xx other than 429 as final.
 
 ## Write paths
 
@@ -100,11 +106,10 @@ A write handler commits its transaction, queues in memory the work the write lef
 `Store.ingest` runs one transaction:
 
 1. For a delete event, take the user lock.
-2. Insert the item row with `ON CONFLICT DO NOTHING`. A new upsert row is pending at `derived_version = 0`, and a new delete row starts at `derived_version = version`. If the insert succeeds, skip to step 6.
-3. Otherwise lock the row `FOR UPDATE` and apply `decide_event`. On ignore, commit with no change.
+2. Insert the item row with `ON CONFLICT DO NOTHING`. A new upsert row is pending at `derived_version = 0`, and a new delete row starts at `derived_version = version`. If the insert succeeds, add the `sources` row with `ON CONFLICT DO NOTHING`, which never overwrites a disconnect, and commit.
+3. Otherwise lock the row `FOR UPDATE` and apply `decide_event`. On ignore, commit with no change. On apply, add the `sources` row the same way.
 4. For an upsert, set `version`, `kind`, and `content`, and clear `forgotten_version`. `facts` stays, so reads show the old atomics until the extraction commits.
 5. For a delete, apply the fact diff from `facts` to the empty set. Set `version`, `kind`, and `derived_version = version`, and clear `content`, `facts`, and `forgotten_version`.
-6. Add the `sources` row if it is missing, and commit. `ON CONFLICT DO NOTHING` never overwrites a disconnect.
 
 ### The fact diff
 
@@ -115,19 +120,17 @@ A write handler commits its transaction, queues in memory the work the write lef
 3. Insert each added atomic with its embedding, using `ON CONFLICT DO NOTHING`, and the item's backer row.
 4. Mark dirty the topic of each removed or added fact. A mark upserts the `dirty_topics` row with a new `gen` from `dirty_gen`.
 
-A fact in both versions is untouched, so its atomic keeps its ID through an edit.
-
 ### `DELETE /v1/users/{u}/items/{s}/{i}`
 
 `Store.forget_item` takes the user lock and inserts a version-0 tombstone if the item is unknown. Otherwise it locks the row, applies the fact diff from `facts` to the empty set, sets `forgotten_version = version`, and clears `content` and `facts`.
 
 ### Disconnect and connect
 
-`Store.set_connected` takes the user lock, upserts the `sources` row with the new flag, and marks dirty every topic with a backer in the source. A disconnect before the source's first event inserts the row, so that event cannot reconnect the source. After a connect, the atomics are visible at once, and summaries follow through consolidation.
+`Store.set_connected` takes the user lock, upserts the `sources` row with the new flag, and marks dirty every topic with a backer in the source. A disconnect before the source's first event inserts the row, so that event cannot reconnect the source. A connect sets the flag back, so the read rule shows the atomics at once, and the dirty marks rebuild the summaries.
 
 ## Background jobs
 
-A job is one attempt at one extraction or one consolidation. It holds a slot from its first read to its commit, so at most `SIDECAR_MAX_INFLIGHT` sidecar calls are in flight. A queued job holds a key, never a version or content.
+A job is one attempt at one extraction or one consolidation. It holds a slot from its first read to its commit, so at most `SIDECAR_MAX_INFLIGHT` sidecar calls are in flight.
 
 ### Extraction
 
@@ -141,25 +144,25 @@ An item sits in at most one queue or running job, so a burst of edits wastes at 
 
 1. In one statement, read the topic's visible atomics sorted by `fact_key`, the summary's `member_keys`, and the dirty row's `gen`.
 2. Below 3 atomics, or with keys equal to `member_keys`, skip the call. Otherwise call `consolidate`.
-3. In `commit_topic`, take the user lock and read the visible keys again. If they changed, discard the result and mark the topic again in memory. Otherwise delete the summary below 3 keys, or store the new one if the call ran. Then delete the dirty row if its `gen` is unchanged.
+3. In `commit_topic`, take the user lock and read the visible keys again. Discard the result and mark the topic again in memory if the keys changed, or if no call ran and the stored `member_keys` no longer equal them. Otherwise delete the summary below 3 keys, or store the new one if the call ran. Then delete the dirty row if its `gen` is unchanged.
 
-`consolidate` is deterministic and ignores order, so an unchanged key set means a correct result. A mark during the job changes `gen`, so the row stays and the topic runs again. A change that only adds or removes a backer marks the topic, but its job makes no call.
+A mark during the job changes `gen`, so the row stays and the topic runs again. A change that only adds or removes a backer marks the topic, but its job makes no call.
 
 ### Retries and timeouts
 
 | Failure | Outcome |
 | --- | --- |
 | 429, any 5xx, connection error, 30 s timeout, malformed 200 body | Retry |
-| Unexpected exception in the job, such as a Postgres error | Retry, log the traceback |
+| Unexpected exception, such as a Postgres error | Retry, log the traceback |
 | Any other status, such as 400 | Log and drop the job |
 
-A retry gives back its slot, sleeps 50 ms doubling up to 2 s, times a random factor from 0.5 to 1.5, and goes to the front of its queue. Retries have no limit, and the engine logs a warning at the eighth failure in a row. The commit checks above reject any result whose input changed, so no slow or retried call commits a stale result. A dropped job leaves its item pending, or its topic dirty, until the next write to it or the next restart.
+A retry gives back its slot, sleeps 50 ms doubling up to 2 s, times a random factor from 0.5 to 1.5, and goes to the front of its queue. Retries have no limit. Once a job has failed eight times in a row, the engine warns that the sidecar may be down. It stays quiet until a call succeeds or gets a non-retryable status, then logs that the sidecar is back. A dropped job leaves its item pending, or its topic dirty, until the next write to it or the next restart.
 
-The client opens a new TCP connection for each call, because reused connections stalled on a delayed ACK. [verification.md](verification.md) has the cause and the measurements.
+The client opens a new TCP connection for each call. [verification.md](verification.md) explains why.
 
 ## Scheduling under the rate limit
 
-The dispatcher starts a job whenever a slot is free and `Scheduler.next_job` returns one. Work waits in three lanes, each a line of FIFO queues that take turns:
+Whenever a slot is free, the dispatcher asks `Scheduler.next_job` for a job. Work waits in three lanes, each a line of FIFO queues that take turns:
 
 - `live`: one queue per user and source, while it holds 32 items or fewer.
 - `bulk`: the same queues while they hold more than 32.
@@ -175,7 +178,7 @@ Each `next_job` call takes the next slot of the cycle `live`, `live`, `live`, `b
 | `bulk` | `bulk`, `live`, `consolidate` |
 | `consolidate` | `consolidate`, `live`, `bulk` |
 
-No slot idles while any lane has work. Of every six jobs started, `live` gets at least three whenever it has work, and `bulk` at least two. A live event from another source never waits behind a backfill, and the backfill never starves. `consolidate` gets at most one while any item waits, at least one whenever a topic is ready, and all six when no item waits. A summary built while its user's items still wait is usually rebuilt soon after, so the cap saves calls.
+No slot idles while any lane has work. `bulk` keeps two turns in six while live work arrives, so a backfill never starves. A live event from another source waits a few calls, never for the whole backfill. It waits for a slot to free, for the other non-empty `live` queues ahead of it, and for the `bulk` turns in between. Only the `consolidate` slot tries `consolidate` before an extraction lane. So while any item waits, summaries get at most one turn in six, and at least one when a topic is ready. A summary built while its user's items wait is usually rebuilt soon after, so the cap saves calls.
 
 ### Debounce
 
@@ -183,22 +186,22 @@ Every write that can change a topic's visible key set marks the topic, and the s
 
 ## Read paths
 
-- `GET /recall` loads the user's visible memories in one statement. Python scores each with `cosine(embed(q), embedding)` and returns the top `k` by score, then by `id`. `k` defaults to 10 and is clamped to 1 to 100.
-- `GET /memories` loads the same set, keeps the memories whose `id` sorts after `cursor`, and returns `limit` of them, 500 by default, clamped to 1 to 1,000. `next_cursor` is the page's last `id`, or null at the end. Every page loads the full set, so a full listing costs pages times memories.
+- `GET /recall` loads the user's visible memories in one statement. Python scores each with `cosine(embed(q), embedding)` and returns the top `k` by score, then by `id`. `k` is clamped to 1 to 100, default 10.
+- `GET /memories` runs the same statement for every page. Python keeps the memories whose `id` sorts after `cursor` and returns `limit` of them, 500 by default, clamped to 1 to 1,000. `next_cursor` is the page's last `id`, or null at the end.
 - `GET /memories/{id}` picks the atomic or the summary query by ID prefix.
 
 ## Startup and crash recovery
 
-Every state change is one transaction, so `kill -9` leaves either the whole commit or nothing, and all pending work is in the tables. `python -m app` starts in this order:
+`python -m app` starts in this order:
 
 1. Listen on port 8080. Every route, `/v1/health` included, returns 503 until step 5.
 2. Open the pool, retrying every 0.5 s until Postgres accepts connections.
 3. Run `schema.sql`.
-4. In `Engine.recover`, queue every pending item in `seq` order and mark every `dirty_topics` row in memory. There is no source filter, so items of a disconnected source are extracted before a connect.
+4. In `Engine.recover`, queue every pending item in `seq` order and mark every `dirty_topics` row in memory. There is no source filter, so items are extracted even while their source is disconnected.
 5. Start the dispatcher and set the ready flag.
 
-If step 3 or 4 fails, the process drops the pool, waits 1 s, and starts again at step 2. Recovered topics get new timers, so each is ready 0.5 s after recovery. A call in flight at the kill runs again from its first read and gives the same result.
+If step 3 or 4 fails, the process drops the pool, waits 1 s, and starts again at step 2. Recovered topics get new timers, so each is ready 0.5 s after recovery. A call in flight at a kill left no commit, so its item is still pending or its topic still dirty, and step 4 queues it again.
 
 ## At 100 times the data
 
-The README says what breaks first. In code, app processes would share the 20 slots through 20 advisory lock keys and claim pending items with `FOR UPDATE SKIP LOCKED`. `_apply_facts` would store each summary's item lineage, and `GET /memories` would page in SQL with `WHERE id > $cursor ORDER BY id LIMIT $limit`.
+With several app processes, each job would hold one of 20 `pg_try_advisory_lock` keys for the duration of its sidecar call, and workers would claim pending items with `FOR UPDATE SKIP LOCKED`. Stored summary lineage would need updates in `_apply_facts`, `set_connected`, and `commit_topic`, because backers, connections, and members all change it. `GET /memories` would page in SQL with `WHERE id > $cursor ORDER BY id LIMIT $limit`.
