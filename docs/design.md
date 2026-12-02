@@ -1,6 +1,8 @@
 # Memory service design
 
-The service turns each user's source items into atomic and summary memories. Postgres 16 holds all state with `fsync` and `synchronous_commit` left on, so a commit is on disk before it returns. One Python 3.12 asyncio process serves HTTP on port 8080 and runs up to `SIDECAR_MAX_INFLIGHT` sidecar jobs, 20 by default. The [README](../README.md) has the summary and the decisions table, and [verification.md](verification.md) records what was run and measured. Part 2 is in [STATISTICS.md](../STATISTICS.md).
+The service turns each user's source items into atomic and summary memories. Postgres 16 holds all state with `fsync` and `synchronous_commit` left on, so a commit is on disk before it returns. `POSTGRES_INITDB_ARGS` in `docker-compose.yml` and `scripts/test-db.sh` sets C collation, so text compares in byte order. Under `en_US.utf8`, comparing IDs in some writing systems takes time quadratic in their length. The setting applies only when initdb creates the data volume.
+
+One Python 3.12 asyncio process serves HTTP on port 8080 and runs up to `SIDECAR_MAX_INFLIGHT` sidecar jobs, 20 by default. The [README](../README.md) has the summary and the decisions table, and [verification.md](verification.md) records what was run and measured. Part 2 is in [STATISTICS.md](../STATISTICS.md).
 
 ## Data model and lineage
 
@@ -36,7 +38,7 @@ SEQUENCE dirty_gen
 
 An item is pending extraction while it matches the `items_pending` predicate. A forget leaves `derived_version` alone, so the predicate also tests `forgotten_version IS NULL`.
 
-`backers` is the lineage, with one row for each pair of a fact and an item that currently states it. Its primary key finds the items behind a fact, and `backers_item` finds the facts of an item. A summary stores only the `fact_key`s it was built from.
+`backers` is the lineage, with one row for each pair of a fact and an item that currently states it. Its primary key finds the items behind a fact, and `backers_item` finds the facts of an item.
 
 A memory ID is `mem_a_` or `mem_s_` plus 20 hex digits of SHA-256 over the user and the `fact_key` or topic. When a second item states a fact, `ON CONFLICT DO NOTHING` keeps the existing atomic and its ID. A rebuild upserts the summary on `(user_id, topic)`, so its ID never changes either.
 
@@ -93,11 +95,11 @@ A memory change first takes the user's lock, `pg_advisory_xact_lock(hashtextexte
 
 For a new item, the row lock is the insert's unique-index lock, and for a known item it is `SELECT ... FOR UPDATE`. A plain upsert changes no memory, so it skips the user lock. A backfill's upserts therefore wait only on their own item rows, and on the `sources` row while a connect or disconnect of the same source runs. Disconnect and connect never lock item rows, because an upsert holds its item row while it inserts the `sources` row.
 
-Two races serialize on the item row: an edit and a forget of one item at once, and an edit during the item's extraction. If the forget commits first, the edit finds the tombstone. If the edit commits first, the forget tombstones the edit's version, which is never extracted. In the second race, the extraction commit sees the new version and discards its result.
+Two races serialize on the item row: an edit and a forget of one item at once, and an edit during the item's extraction. If the forget commits first, the edit finds the tombstone. If the edit commits first, the forget tombstones the edit's version, which is never extracted. In the second, the extraction commit discards its stale result.
 
 ## What a 2xx promises
 
-A write handler commits its transaction, queues in memory the work the write left, and only then replies 200. After a crash, startup finds that work in the tables. Only a malformed request gets a 400, such as an ID that is not 1 to 200 ASCII letters, digits, or hyphens. An unexpected error is a JSON 500, never a 4xx, because the harness treats a 4xx other than 429 as final.
+A write handler commits its transaction, queues in memory the work the write left, and only then replies 200. After a crash, startup finds that work in the tables. Only a malformed request gets a 400, such as an ID that is not 1 to 200 characters long, or has a character other than `-` for which `str.isalnum()` is false. An unexpected error is a JSON 500, never a 4xx, because the harness treats a 4xx other than 429 as final.
 
 ## Write paths
 
@@ -156,7 +158,7 @@ A mark during the job changes `gen`, so the row stays and the topic runs again. 
 | Unexpected exception, such as a Postgres error | Retry, log the traceback |
 | Any other status, such as 400 | Log and drop the job |
 
-A retry gives back its slot, sleeps 50 ms doubling up to 2 s, times a random factor from 0.5 to 1.5, and goes to the front of its queue. Retries have no limit. Once a job has failed eight times in a row, the engine warns that the sidecar may be down. It stays quiet until a call succeeds or gets a non-retryable status, then logs that the sidecar is back. A dropped job leaves its item pending, or its topic dirty, until the next write to it or the next restart.
+A retry gives back its slot, sleeps 50 ms doubling up to 2 s, times a random factor from 0.5 to 1.5, and goes to the front of its queue. Retries have no limit. After eight failed sidecar calls in a row across all jobs, the engine warns once that the sidecar may be down. The next result or non-retryable status logs that it is back. A job that fails eight times outside the sidecar logs one warning of its own. A dropped job leaves its item pending, or its topic dirty, until the next write to it or the next restart.
 
 The client opens a new TCP connection for each call. [verification.md](verification.md) explains why.
 
@@ -168,7 +170,7 @@ Whenever a slot is free, the dispatcher asks `Scheduler.next_job` for a job. Wor
 - `bulk`: the same queues while they hold more than 32.
 - `consolidate`: one queue per user, of topics whose debounce has ended.
 
-A queue that crosses 32 moves to the back of the other lane. A retried job goes to the front of its own queue.
+A queue that crosses 32 moves to the back of the other lane.
 
 Each `next_job` call takes the next slot of the cycle `live`, `live`, `live`, `bulk`, `bulk`, `consolidate`. If that lane has nothing ready, the call falls back in a fixed order:
 
@@ -178,7 +180,7 @@ Each `next_job` call takes the next slot of the cycle `live`, `live`, `live`, `b
 | `bulk` | `bulk`, `live`, `consolidate` |
 | `consolidate` | `consolidate`, `live`, `bulk` |
 
-No slot idles while any lane has work. `bulk` keeps two turns in six while live work arrives, so a backfill never starves. A live event from another source waits a few calls, never for the whole backfill. It waits for a slot to free, for the other non-empty `live` queues ahead of it, and for the `bulk` turns in between. Only the `consolidate` slot tries `consolidate` before an extraction lane. So while any item waits, summaries get at most one turn in six, and at least one when a topic is ready. A summary built while its user's items wait is usually rebuilt soon after, so the cap saves calls.
+No slot idles while any lane has work. `bulk` keeps two turns in six while live work arrives, so a backfill never starves. A live event from another source waits a few calls, never for the whole backfill. It waits for a slot to free, for the other non-empty `live` queues ahead of it, and for the `bulk` turns in between. Only the `consolidate` slot tries `consolidate` before an extraction lane. So while any item waits, summaries get at most one turn in six, and at least one when a topic is ready.
 
 ### Debounce
 
@@ -188,7 +190,6 @@ Every write that can change a topic's visible key set marks the topic, and the s
 
 - `GET /recall` loads the user's visible memories in one statement. Python scores each with `cosine(embed(q), embedding)` and returns the top `k` by score, then by `id`. `k` is clamped to 1 to 100, default 10.
 - `GET /memories` runs the same statement for every page. Python keeps the memories whose `id` sorts after `cursor` and returns `limit` of them, 500 by default, clamped to 1 to 1,000. `next_cursor` is the page's last `id`, or null at the end.
-- `GET /memories/{id}` picks the atomic or the summary query by ID prefix.
 
 ## Startup and crash recovery
 
