@@ -59,6 +59,18 @@ CREATE TABLE IF NOT EXISTS summaries (
     member_keys text[] NOT NULL,                        -- sorted fact_keys it was built from
     PRIMARY KEY (user_id, topic)
 );
+-- A summary has at least MIN_FACTS (3) members. Added as a migration, so a table created
+-- before this check gets it too.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'summaries'::regclass AND conname = 'summaries_min_members'
+    ) THEN
+        ALTER TABLE summaries ADD CONSTRAINT summaries_min_members CHECK (cardinality(member_keys) >= 3);
+    END IF;
+END
+$$;
 
 -- Every dirty mark takes a fresh gen from this one sequence, so a gen is never reused, not
 -- even by a topic whose dirty row was cleared and created again.

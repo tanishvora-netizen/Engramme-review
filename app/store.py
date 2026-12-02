@@ -59,6 +59,15 @@ ON CONFLICT (user_id, source_id, item_id) DO NOTHING
 RETURNING true
 """
 
+# The tombstone a user forget leaves for an item never seen: version 0, nothing applied, and
+# forgotten at 0, the version the reference records. kind is 'delete' because it has no content.
+_INSERT_TOMBSTONE = """
+INSERT INTO items (user_id, source_id, item_id, version, kind, content, forgotten_version, derived_version)
+VALUES ($1, $2, $3, 0, 'delete', NULL, 0, 0)
+ON CONFLICT (user_id, source_id, item_id) DO NOTHING
+RETURNING true
+"""
+
 
 # Visibility (spec, "Visibility (the read rule)"). Each read below is one statement built from
 # these pieces, so it sees one snapshot.
@@ -216,6 +225,58 @@ class Store:
             )
             return IngestResult(pending=False, dirty_topics=frozenset(dirty))
 
+    async def forget_item(self, key: ItemKey) -> frozenset[str]:
+        """DELETE /v1/users/{u}/items/{s}/{i} (user forget) in one transaction. Returns the dirty topics.
+
+        The item's applied facts are removed now (its backers, any atomic left with none, and
+        any summary built from such an atomic), so reads are clean once this commits. The row
+        stays as a tombstone with content and facts cleared. Idempotent.
+        """
+        user_id, source_id, item_id = key
+        async with self.pool.acquire() as conn, conn.transaction():
+            await _lock_user(conn, user_id)
+            # An item never seen gets a tombstone, so later events for it are judged by the
+            # redelete policy like those of any forgotten item.
+            if await conn.fetchval(_INSERT_TOMBSTONE, *key):
+                return frozenset()
+            # Lock the row: a concurrent edit commits either before this reads the row (then
+            # forgotten_version = version below covers the edit's version) or after this commits
+            # (then it finds the tombstone).
+            row = await conn.fetchrow(f"SELECT facts FROM items WHERE {_ITEM} FOR UPDATE", *key)
+            dirty = await self._apply_facts(conn, user_id, source_id, item_id, _load_facts(row["facts"]), [])
+            await conn.execute(
+                f"UPDATE items SET forgotten_version = version, content = NULL, facts = '[]' WHERE {_ITEM}", *key
+            )
+            return frozenset(dirty)
+
+    async def set_connected(self, user_id: str, source_id: str, connected: bool) -> frozenset[str]:
+        """Disconnect or connect a source in one transaction. Returns the dirty topics.
+
+        Item rows and their facts are kept: the read rule hides or shows the source's backers
+        the moment this commits. Every topic with a backer in the source may change its visible
+        fact set, so it is marked dirty. Never locks item rows: ingest locks an item row and then
+        the sources row, so taking them in the other order here could deadlock.
+        """
+        async with self.pool.acquire() as conn, conn.transaction():
+            await _lock_user(conn, user_id)  # marking topics dirty needs it
+            # An upsert, so a disconnect before the source's first event sticks (ingest never
+            # overwrites this row).
+            await conn.execute(
+                "INSERT INTO sources (user_id, source_id, connected) VALUES ($1, $2, $3)"
+                " ON CONFLICT (user_id, source_id) DO UPDATE SET connected = excluded.connected",
+                user_id, source_id, connected,
+            )
+            rows = await conn.fetch(
+                "SELECT DISTINCT a.topic FROM backers b"
+                " JOIN atomics a ON a.user_id = b.user_id AND a.fact_key = b.fact_key"
+                " WHERE b.user_id = $1 AND b.source_id = $2",
+                user_id, source_id,
+            )
+            dirty = frozenset(r["topic"] for r in rows)
+            if dirty:
+                await self._mark_dirty(conn, user_id, dirty)
+            return dirty
+
     async def commit_extraction(self, key: ItemKey, version: int, facts: Sequence[Fact]) -> ExtractionCommit:
         """Apply an extraction of `version` only if the item is still pending at that version;
         otherwise discard it as stale."""
@@ -243,8 +304,10 @@ class Store:
         if they are still exactly the topic's visible facts; otherwise discard it (False).
 
         Below MIN_FACTS the summary is deleted. A None `summary_text` keeps the stored summary,
-        for when the fact set already matches it. The dirty row is cleared only if no mark came
-        after the one with `gen`, so a newer change still gets its own consolidation.
+        for when the fact set already matches it; if the stored summary was not built from
+        exactly `keys`, there is nothing right to keep, so nothing is committed (False). The
+        dirty row is cleared only if no mark came after the one with `gen`, so a newer change
+        still gets its own consolidation.
         """
         async with self.pool.acquire() as conn, conn.transaction():
             await _lock_user(conn, user_id)
@@ -254,7 +317,10 @@ class Store:
                 return False
             if len(member_keys) < MIN_FACTS:
                 await conn.execute("DELETE FROM summaries WHERE user_id = $1 AND topic = $2", user_id, topic)
-            elif summary_text is not None:
+            elif summary_text is None:
+                if current.summary_keys != tuple(member_keys):
+                    return False
+            else:
                 await conn.execute(
                     """
                     INSERT INTO summaries (user_id, topic, id, text, embedding, member_keys)

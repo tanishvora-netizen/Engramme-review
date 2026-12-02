@@ -5,6 +5,7 @@ from __future__ import annotations
 from memkit import core
 
 from app.model import Event, Fact, ItemKey, Memory
+from app.store import TopicState
 
 # Topic project:atlas and four of its facts.
 ATLAS = "project:atlas"
@@ -12,6 +13,7 @@ A = "Ana is leading the Atlas project."
 B = "Ben joined the Atlas project."
 C = "The Atlas project deadline is March 3."
 D = "The Atlas project budget is 500 dollars."
+SUMMARY = "Project Atlas: ..."
 
 
 def facts(*texts: str) -> list[Fact]:
@@ -21,6 +23,10 @@ def facts(*texts: str) -> list[Fact]:
         assert match is not None, f"not a fact sentence: {text!r}"
         out.append(Fact(core.fact_key_for(text), match.topic, text))
     return out
+
+
+def key_of(text: str) -> str:
+    return facts(text)[0].fact_key
 
 
 def ev(key: ItemKey, version: int, kind: str = "upsert", content: str | None = None) -> Event:
@@ -37,6 +43,13 @@ async def seed(store, key: ItemKey, *texts: str, version: int = 1):
 def keys(st) -> tuple[str, ...]:
     """The fact keys of a TopicState (Task 3), in its order."""
     return tuple(f.fact_key for f in st.facts)
+
+
+async def summarize(store, user_id: str = "u1", text: str = SUMMARY) -> TopicState:
+    """One consolidation commit for topic ATLAS as it is now. Returns the state it was built from."""
+    st = await store.load_topic(user_id, ATLAS)
+    assert await store.commit_topic(user_id, ATLAS, st.gen, keys(st), text)
+    return st
 
 
 def texts(memories: list[Memory]) -> set[str]:

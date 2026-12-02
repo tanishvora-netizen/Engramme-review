@@ -5,11 +5,7 @@ from memkit.core import embed
 from app.db import ensure_schema
 from app.model import atomic_id
 from app.store import ExtractionCommit
-from tests.helpers import A, B, C, ev, facts, seed, texts
-
-
-def key_of(text: str) -> str:
-    return facts(text)[0].fact_key
+from tests.helpers import A, B, C, D, ev, facts, key_of, seed, texts
 
 
 # --- the brief's tests -------------------------------------------------------------------------
@@ -161,18 +157,18 @@ async def test_disconnected_source_is_kept_and_hidden(store, pg):     # R2: inge
 
 
 async def test_losing_last_backer_deletes_summaries_that_contain_it(store, pg):   # R1
-    await seed(store, ("u1", "gmail", "i1"), A, B)
+    await seed(store, ("u1", "gmail", "i1"), A, B, D)
     await seed(store, ("u1", "gmail", "i2"), C)
     await seed(store, ("u1", "gcal", "i3"), B)
-    # A summary built before C existed: its members are A and B only.
+    # A summary built before C existed: its members are A, B and D only.
     await pg.execute(
         "INSERT INTO summaries (user_id, topic, id, text, embedding, member_keys) VALUES ($1, $2, $3, $4, $5, $6)",
-        "u1", "project:atlas", "mem_s_x", "Project Atlas: ...", embed("x"), sorted([key_of(A), key_of(B)]))
+        "u1", "project:atlas", "mem_s_x", "Project Atlas: ...", embed("x"), sorted(key_of(t) for t in (A, B, D)))
     count = "SELECT count(*) FROM summaries"
     await store.ingest(ev(("u1", "gmail", "i2"), 2, kind="delete"))      # C is gone, but not a member
     assert await pg.fetchval(count) == 1
-    await store.ingest(ev(("u1", "gmail", "i1"), 2, content=A))
-    await store.commit_extraction(("u1", "gmail", "i1"), 2, facts(A))   # B still backed by gcal/i3
+    await store.ingest(ev(("u1", "gmail", "i1"), 2, content=f"{A} {D}"))
+    await store.commit_extraction(("u1", "gmail", "i1"), 2, facts(A, D))  # B still backed by gcal/i3
     assert await pg.fetchval(count) == 1
     await store.ingest(ev(("u1", "gcal", "i3"), 2, kind="delete"))       # B loses its last backer
     assert await pg.fetchval(count) == 0

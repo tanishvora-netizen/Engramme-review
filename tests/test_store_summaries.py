@@ -1,23 +1,17 @@
 import asyncio
 
+import asyncpg
+import pytest
 from memkit.core import embed
 
+from app.db import ensure_schema
 from app.model import summary_id
 from app.store import TopicState
-from tests.helpers import ATLAS, A, B, C, D, ev, facts, keys, seed, summaries
-
-SUMMARY = "Project Atlas: ..."
+from tests.helpers import ATLAS, SUMMARY, A, B, C, D, ev, facts, keys, seed, summaries, summarize
 
 
 def by_key(*texts: str) -> list[str]:
     return [f.text for f in sorted(facts(*texts), key=lambda f: f.fact_key)]
-
-
-async def summarize(store, user_id: str = "u1", text: str | None = SUMMARY) -> TopicState:
-    """One consolidation commit for topic ATLAS as it is now. Returns the state it was built from."""
-    st = await store.load_topic(user_id, ATLAS)
-    assert await store.commit_topic(user_id, ATLAS, st.gen, keys(st), text)
-    return st
 
 
 async def set_connected(pg, source_id: str, connected: bool) -> None:
@@ -95,7 +89,8 @@ async def test_summary_fields_get_memory_and_load_topic(store):
     assert (summ.id, summ.kind, summ.topic, summ.text, summ.fact_key) == (
         summary_id("u1", ATLAS), "summary", ATLAS, SUMMARY, None)
     assert set(summ.members) == atomic_ids and summ.items == (("gcal", "i2"), ("gmail", "i1"))
-    assert len(summ.embedding) == 64 and max(abs(x - y) for x, y in zip(summ.embedding, embed(SUMMARY))) < 1e-6
+    expected = embed(SUMMARY)
+    assert len(summ.embedding) == len(expected) and max(abs(x - y) for x, y in zip(summ.embedding, expected)) < 1e-6
     assert [m.id for m in memories] == sorted(m.id for m in memories) and len(memories) == 4
     assert await store.get_memory("u1", summ.id) == summ
     assert await store.get_memory("u2", summ.id) is None                # IDs are scoped by user
@@ -162,6 +157,35 @@ async def test_gen_is_never_reused_after_the_dirty_row_is_cleared(store):   # R1
     assert (await store.load_topic("u1", ATLAS)).gen > old.gen
     assert await store.commit_topic("u1", ATLAS, old.gen, keys(old), None)  # a late duplicate of the old job
     assert await store.dirty_topics() == [("u1", ATLAS)]
+
+
+async def test_keeping_the_summary_requires_it_to_match_the_fact_set(store):    # R16
+    await seed(store, ("u1", "gmail", "i1"), A, B, C)
+    st = await store.load_topic("u1", ATLAS)
+    assert not await store.commit_topic("u1", ATLAS, st.gen, keys(st), None)   # there is no summary to keep
+    assert await store.dirty_topics() == [("u1", ATLAS)] and not summaries(await store.visible_memories("u1"))
+    await summarize(store)
+    await seed(store, ("u1", "gcal", "i2"), D)
+    st = await store.load_topic("u1", ATLAS)
+    assert not await store.commit_topic("u1", ATLAS, st.gen, keys(st), None)   # the summary lacks D
+    assert await store.dirty_topics() == [("u1", ATLAS)]
+    [summ] = summaries(await store.visible_memories("u1"))
+    assert len(summ.members) == 3
+
+
+async def test_a_summary_needs_three_members_even_on_an_existing_table(pg):    # R16
+    insert = (
+        "INSERT INTO summaries (user_id, topic, id, text, embedding, member_keys)"
+        " VALUES ('u1', 'project:atlas', 'mem_s_x', 'x', '{}', $1)"
+    )
+    with pytest.raises(asyncpg.CheckViolationError):
+        await pg.execute(insert, ["a", "b"])
+    # A database created before the check gets it on the next start, and starting again is a no-op.
+    await pg.execute("ALTER TABLE summaries DROP CONSTRAINT summaries_min_members")
+    await ensure_schema(pg); await ensure_schema(pg)
+    with pytest.raises(asyncpg.CheckViolationError):
+        await pg.execute(insert, ["a", "b"])
+    await pg.execute(insert, ["a", "b", "c"])
 
 
 # --- races --------------------------------------------------------------------------------------
