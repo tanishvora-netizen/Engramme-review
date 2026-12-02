@@ -274,8 +274,10 @@ docker compose up -d --build
 .venv/bin/python scripts/loadtest.py --users 500 --items 200000 --concurrency 32 --seed 2026 --out results.json
 ```
 
-The script prints each number above and ends with a PASS or FAIL line per target. It takes about
-30 minutes, almost all of it spent waiting for extraction. For a shorter run, `--duration-s N`
+The script prints each number above and ends with one verdict line per check, marked PASS, FAIL,
+or SKIP. SKIP marks a recall window with too few samples for a p95, outside the send windows; it
+is printed but not gated. The run takes about 30 minutes, almost all of it spent waiting for
+extraction. For a shorter run, `--duration-s N`
 stops the main ingest after N seconds.
 
 ### What the load test does
