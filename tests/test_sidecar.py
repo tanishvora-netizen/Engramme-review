@@ -128,10 +128,12 @@ async def stub_sidecar(body: bytes):
         ("extract", b'{"memories": "x"}'),
         ("extract", b'{"memories": [{"fact_key": "k", "topic": "t"}]}'),
         ("extract", b'{"memories": [{"fact_key": 1, "topic": "t", "text": "x"}]}'),
+        ("extract", b'{"memories": [{"fact_key": "k", "topic": "t", "text": "\xff"}]}'),  # not UTF-8
         ("consolidate", b"not json"),
         ("consolidate", b"{}"),
         ("consolidate", b'{"summary": "x"}'),
         ("consolidate", b'{"summary": {"text": null}}'),
+        ("consolidate", b'{"summary": {"topic": "t", "text": "\xff"}}'),  # not UTF-8
     ],
 )
 async def test_malformed_response_is_retryable(call, body):

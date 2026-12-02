@@ -36,6 +36,7 @@ class Engine:
         self._inflight = 0  # jobs holding a slot
         self._backing_off = 0  # jobs sleeping before a retry: no slot, and in no queue
         self._failures: dict[Job, int] = {}  # failed attempts in a row, per job
+        self._outage = False  # warned that the sidecar looks down, and no call has succeeded since
         self._wake = asyncio.Event()  # set by notify_* and whenever a slot frees
         self._tasks: set[asyncio.Task] = set()
         self._rng = random.Random()
@@ -78,6 +79,8 @@ class Engine:
                 if wait_s is None or wait_s > 0:
                     with contextlib.suppress(TimeoutError):
                         await asyncio.wait_for(self._wake.wait(), wait_s)
+                else:
+                    await asyncio.sleep(0)  # a topic is due already: go again, but let other tasks run first
         finally:
             for task in self._tasks:
                 task.cancel()
@@ -121,8 +124,10 @@ class Engine:
             self._scheduler.done(job)
             return
         failures = self._failures[job] = self._failures.get(job, 0) + 1
-        if failures == WARN_AFTER_FAILURES:
-            log.warning("%s has failed %d times in a row; still retrying", job, failures)
+        if failures >= WARN_AFTER_FAILURES and not self._outage:
+            self._outage = True
+            log.warning("%s has failed %d times in a row; the sidecar may be down. Still retrying, with no more"
+                        " warnings until a call succeeds", job, failures)
         self._backing_off += 1
         try:
             await asyncio.sleep(backoff_delay(failures - 1, self._rng))
@@ -130,6 +135,12 @@ class Engine:
             self._backing_off -= 1
         self._scheduler.requeue_front(job, time.monotonic())
         self._wake.set()
+
+    def _sidecar_answered(self) -> None:
+        """Ends an outage. Called after a sidecar answer, not when a job ends: a job can end without a call."""
+        if self._outage:
+            self._outage = False
+            log.warning("the sidecar is answering again")
 
     async def _attempt(self, job: Job) -> bool:
         """Run the job once. Returns True if it failed and should be retried."""
@@ -142,6 +153,7 @@ class Engine:
             log.debug("%s will retry: %s", job, exc)
             return True
         except InvalidRequestError as exc:
+            self._sidecar_answered()
             log.error("%s dropped: the sidecar rejected its input: %s", job, exc)
         except Exception:
             log.exception("%s failed unexpectedly; will retry", job)
@@ -155,6 +167,7 @@ class Engine:
             return  # extracted, deleted or forgotten since it was queued
         version, content = loaded
         facts = await self._sidecar.extract(content)
+        self._sidecar_answered()
         result = await self._store.commit_extraction(key, version, facts)
         if result.still_pending:
             self.notify_item(key)  # edited during the call, so the result was stale: run again
@@ -169,5 +182,6 @@ class Engine:
             text = None  # no summary is due, or the stored one is still right: no sidecar call
         else:
             text = await self._sidecar.consolidate(state.facts)
+            self._sidecar_answered()
         if not await self._store.commit_topic(user_id, topic, state.gen, keys, text):
             self.notify_topics(user_id, [topic])  # the fact set changed meanwhile: run again

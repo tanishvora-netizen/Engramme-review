@@ -4,10 +4,10 @@ import logging
 import pytest
 from memkit import core
 
-from app.engine import Engine
+from app.engine import WARN_AFTER_FAILURES, Engine
 from app.model import Fact
 from app.scheduler import Scheduler
-from app.sidecar import InvalidRequestError, SidecarClient
+from app.sidecar import InvalidRequestError, RetryableError, SidecarClient
 from tests.helpers import (
     A,
     B,
@@ -84,7 +84,7 @@ async def test_converges_under_heavy_failure(engine, store, sidecar_url):
 async def test_never_exceeds_slot_limit(engine, store, sidecar_url):
     # Lift the sidecar's own cap, so its peak_concurrency counts our calls instead of being held
     # at 20 by its 429s.
-    await admin_config(sidecar_url, max_concurrency=1000)
+    await admin_config(sidecar_url, max_concurrency=1000, latency_min_ms=300, latency_max_ms=300)
     await admin_reset_stats(sidecar_url)
     items = make_items(seed=3, users=2, per_user=100)
     await ingest_all(store, engine, items)
@@ -226,3 +226,46 @@ async def test_drain_waits_for_jobs_backing_off(store):
             assert not await engine.drain(1.0)
     finally:
         await sidecar.close()
+
+
+async def test_outage_warns_once_and_once_on_recovery(store, sidecar_url, caplog, monkeypatch):
+    monkeypatch.setattr("app.engine.backoff_delay", lambda attempt, rng: 0.0)
+    await admin_config(sidecar_url, failure_rate=0.0)
+    items = make_items(seed=8, users=1, per_user=5)
+    sidecar = SidecarClient(sidecar_url)
+    try:
+        # Enough failed calls for every item's job to pass the threshold.
+        down = FailingSidecar(sidecar, 3 * len(items) * WARN_AFTER_FAILURES, RetryableError("503 down"))
+        engine = Engine(store, down, Scheduler())
+        with caplog.at_level(logging.WARNING, logger="app.engine"):
+            async with running(engine):
+                await ingest_all(store, engine, items)
+                assert await engine.drain(30)
+    finally:
+        await sidecar.close()
+    await assert_converged(store, items)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 2, warnings
+    assert "sidecar may be down" in warnings[0] and "sidecar is answering again" in warnings[1]
+
+
+class DueNowScheduler(Scheduler):
+    """For its first `polls` dispatches, says a topic is due now but hands out no job."""
+
+    def __init__(self, polls: int):
+        super().__init__()
+        self.polls, self.dispatches = polls, 0
+
+    def next_job(self, now):
+        self.dispatches += 1
+        return None
+
+    def next_ready_at(self, now):
+        return now if self.dispatches < self.polls else None
+
+
+async def test_dispatcher_yields_while_a_job_is_due_now():
+    scheduler = DueNowScheduler(polls=10_000)
+    async with running(Engine(None, None, scheduler)):
+        await asyncio.sleep(0)
+        assert scheduler.dispatches < 10_000, "the dispatcher spun without letting other tasks run"
