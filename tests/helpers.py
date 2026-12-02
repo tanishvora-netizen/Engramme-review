@@ -26,10 +26,14 @@ C = "The Atlas project deadline is March 3."
 D = "The Atlas project budget is 500 dollars."
 SUMMARY = "Project Atlas: ..."
 
-# R21: API.md's IDs are letters, digits and '-'. The service also caps them at 200 characters.
-VALID_IDS = ["u1", "gmail", "item-17", "basic-123456-ab12-u0", "-", "AZaz09", "x" * 200]
+# R21, R38: API.md's IDs are letters, digits and '-', Unicode ones included. The service also caps
+# them at 200 characters. WIDE_ID is 200 letters of 4 UTF-8 bytes each, the most bytes an ID can take
+# (mathematical alphanumerics: glibc collates them fast, unlike CJK Extension B).
+WIDE_ID = "".join(random.Random(38).choices([chr(c) for c in range(0x1D400, 0x1D800) if chr(c).isalnum()], k=200))
+VALID_IDS = ["u1", "gmail", "item-17", "basic-123456-ab12-u0", "-", "AZaz09", "u-\u00e9", "u\u4e2d", "u\u0661",
+             "x" * 200, WIDE_ID]
 INVALID_IDS = [  # one per character class outside the grammar, then one past the cap
-    "", "u_1", "u.1", "u 1", "u\t1", "u1\n", "u/1", "u:1", "u@1", "u+1", "u%41", "u\u00e9", "u\u0661",
+    "", "u_1", "u.1", "u 1", "u\t1", "u1\n", "u\u00a0", "u/1", "u:1", "u@1", "u+1", "u%41", "u\U0001f600",
     "u\x00", "\ud800", "x" * 201,
 ]
 

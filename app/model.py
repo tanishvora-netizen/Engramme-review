@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -18,8 +17,8 @@ MIN_FACTS = 3  # a topic gets a summary only with at least this many visible ato
 EVENT_KINDS = ("upsert", "delete")
 MAX_VERSION = 2**63 - 1  # the largest Postgres BIGINT
 ID_FIELDS = ("user_id", "source_id", "item_id")
-MAX_ID_LENGTH = 200  # keeps an item's key far below Postgres's btree row limit (about 2,700 bytes)
-_ID = re.compile(rf"[A-Za-z0-9-]{{1,{MAX_ID_LENGTH}}}")
+# Even at 4 UTF-8 bytes a character, three IDs stay under Postgres's btree row limit (about 2,700 bytes).
+MAX_ID_LENGTH = 200
 
 
 @dataclass(frozen=True)
@@ -64,10 +63,11 @@ class Event:
 
 
 def check_id(field: str, value: str) -> None:
-    """Raise ValueError unless `value` is an ID as API.md defines them (letters, digits and '-',
-    read as ASCII), at most MAX_ID_LENGTH characters long."""
-    if not _ID.fullmatch(value):
-        raise ValueError(f"{field} must be 1 to {MAX_ID_LENGTH} ASCII letters, digits or '-'")
+    """Raise ValueError unless `value` is an ID as API.md defines them: letters, digits and '-', at
+    most MAX_ID_LENGTH characters long. Unicode letters and digits count: API.md describes what the
+    harness sends, and a 400 is final to it, so this rejects only what is clearly not an ID."""
+    if not 0 < len(value) <= MAX_ID_LENGTH or not all(c.isalnum() or c == "-" for c in value):
+        raise ValueError(f"{field} must be 1 to {MAX_ID_LENGTH} letters, digits or '-'")
 
 
 def check_storable(field: str, value: str) -> None:

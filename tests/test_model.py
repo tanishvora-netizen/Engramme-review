@@ -51,7 +51,7 @@ def test_parse_rejects_text_postgres_cannot_store(patch):   # R11: NUL and lone 
 
 
 def test_parse_accepts_any_other_unicode():
-    body = {"user_id": "u1", "source_id": "s", "item_id": "i", "version": 1, "kind": "upsert",
+    body = {"user_id": "u-é", "source_id": "s", "item_id": "i", "version": 1, "kind": "upsert",
             "content": "Ana \U0001f469\u200d\U0001f4bb \u2028 tab\there"}
     assert Event.parse(body).content == "Ana \U0001f469\u200d\U0001f4bb \u2028 tab\there"
 

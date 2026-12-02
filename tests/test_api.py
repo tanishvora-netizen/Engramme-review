@@ -220,14 +220,20 @@ async def test_ids_outside_the_api_grammar_are_400(client, engine, pg):   # R21
     assert await pg.fetchval("SELECT count(*) FROM sources") == 0
 
 
-async def test_ids_in_the_api_grammar_are_accepted(client):   # R21
+async def test_ids_in_the_api_grammar_are_accepted(client, store):   # R21, R38
     for value in VALID_IDS:
         r = await client.post("/v1/events", json=BASE | {"user_id": value, "source_id": value, "item_id": value})
         assert r.status == 200, value
+    async with asyncio.timeout(10):   # each extraction writes the item's backer row, the widest key
+        while await store.pending_items():
+            await asyncio.sleep(0.01)
+    for value in VALID_IDS:
+        [memory] = await list_all(client, quote(value, safe=""))
+        assert memory["lineage"]["items"] == [{"source_id": value, "item_id": value}]
         for method, route in ID_ROUTES:
-            path = route.format(value)
+            path = route.format(quote(value, safe=""))
             r = await client.request(method, path)
-            assert r.status == (404 if path.endswith("/mem_a_1") else 200), (method, path)
+            assert r.status == (404 if path.endswith("/mem_a_1") else 200), (method, path[:80])
 
 
 async def test_health_is_503_until_ready(unready_client):   # Review Focus 4
