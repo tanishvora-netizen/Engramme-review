@@ -856,17 +856,17 @@ Consolidation took 25% of completed calls. Probe run 4 is the 60 s load test bel
 - **The harness's pattern stays under 5 s at 200 events/s.** In probe run 1, each probe user got
   a probe every second. The waits no longer grew probe by probe. The two users' probes took at
   most 5.34 s and 4.83 s, against 43.93 s and 35.42 s under the previous rule.
-- **Early in a wide ingest, a lone event waits up to about 11 s.** In probe run 2 the wait grew
-  from 0.51 s for the first probe, 1.0 s in, to 6.84 s for the last, 10.6 s in. Under the
-  previous rule, the only earlier run of this phase, it grew from 0.77 s to 4.56 s. In probe run
-  5, lone events sent 20 to 30 s in waited 9.4 to 10.7 s. The last of them, sent 29.6 s in, was
-  found 39.0 s in, so `live` was still behind then. In probe run 3, from 60 s in, lone events
-  waited 0.26 s. No run sent probes between 30 and 60 s in, and the previous rule was not
-  measured between 11 and 60 s in. Nearly every event in the first seconds starts a queue, so
-  queues join `live` at close to 200 per second. Once `bulk` and `consolidate` have work,
-  `live` gets three turns in six, which I estimate at about 70 calls/s. Under the previous rule
-  no queue had passed 32 items in this phase, so `bulk` was empty and `live` also took the
-  `bulk` turns.
+- **Early in a wide ingest, lone events waited 0.5 to 10.7 s, and three of them 14.7 to
+  18.5 s.** In probe run 2 the wait grew from 0.51 s for the first probe, 1.0 s in, to 6.84 s
+  for the last, 10.6 s in. Under the previous rule, in the only earlier run with lone events
+  this early, it grew from 0.77 s to 4.56 s. In probe run 5, lone events sent 20 to 30 s in
+  waited 9.4 to 10.7 s. The last of them, sent 29.6 s in, was found 39.0 s in, so `live` was
+  still behind then. In probe run 3, from 60 s in, lone events waited 0.26 s. No run sent probes
+  between 30 and 60 s in, and the previous rule was not measured between 11 and 60 s in. Nearly
+  every event in the first seconds starts a queue, so queues join `live` at close to 200 per
+  second. Once `bulk` and `consolidate` have work, `live` gets three turns in six, which I
+  estimate at about 70 calls/s. Under the previous rule no queue had passed 32 items in this
+  phase, so `bulk` was empty and `live` also took the `bulk` turns.
 - **Three lone probes waited far longer than their neighbours.** In probe run 2, the probes sent
   9.1 s and 9.6 s in took 14.71 s and 15.45 s, and the two sent after them were found first. In
   probe run 5, the probe sent 23.0 s in took 18.52 s, against about 10.4 s for the probes around
