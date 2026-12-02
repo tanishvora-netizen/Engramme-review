@@ -1,11 +1,7 @@
-# Keep the app image's build context to what the Dockerfile copies.
-.git
-.venv
-.pytest_cache
+# The app image's build context holds only what the Dockerfile copies.
+*
+!requirements.txt
+!app
+!starter-kit/memkit
 **/__pycache__
 **/*.pyc
-**/*.egg-info
-**/node_modules
-docs
-tests
-scripts

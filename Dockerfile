@@ -11,9 +11,10 @@ WORKDIR /srv
 # Dependencies first, so a code change does not reinstall them.
 COPY requirements.txt ./
 RUN pip install -r requirements.txt
-# The kit provides memkit.core.embed, the one model function the service computes locally.
-COPY starter-kit ./starter-kit
-RUN pip install ./starter-kit
+# From the starter kit, the service needs only memkit.core.embed, the one model function it
+# computes locally. The memkit package uses only the standard library, so a copy in the working
+# directory is enough: `python -m app` imports from there.
+COPY starter-kit/memkit ./memkit
 
 COPY app ./app
 # takehome.json is not in the image. docker-compose.yml mounts it into the working directory.
