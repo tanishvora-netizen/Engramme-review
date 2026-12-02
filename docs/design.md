@@ -80,7 +80,7 @@ The rule filters only disconnects, which keep every row for a later connect. An 
 
 ## Locks
 
-A memory change first takes the user's lock, `pg_advisory_xact_lock(hashtextextended(user_id, 0))`, held until commit or rollback. Rows in `atomics`, `backers`, `summaries`, and `dirty_topics` change only under that lock. Every transaction takes its locks in one order: the user lock, the item row, then the `sources` row.
+A memory change first takes the user's lock, `pg_advisory_xact_lock(hashtextextended(user_id, 0))`, held until commit. Rows in `atomics`, `backers`, `summaries`, and `dirty_topics` change only under that lock. Every transaction takes its locks in one order: the user lock, the item row, then the `sources` row.
 
 | Transaction | Locks, in order |
 | --- | --- |
@@ -97,7 +97,7 @@ Two races serialize on the item row: an edit and a forget of one item at once, a
 
 ## What a 2xx promises
 
-A write handler commits its transaction, queues in memory the work the write left, and only then replies 200. After a crash, startup finds that work in the tables. Only a malformed request gets a 400. An unexpected error is a JSON 500, never a 4xx, because the harness treats a 4xx other than 429 as final.
+A write handler commits its transaction, queues in memory the work the write left, and only then replies 200. After a crash, startup finds that work in the tables. Only a malformed request gets a 400, such as an ID that is not 1 to 200 ASCII letters, digits, or hyphens. An unexpected error is a JSON 500, never a 4xx, because the harness treats a 4xx other than 429 as final.
 
 ## Write paths
 
@@ -162,13 +162,13 @@ The client opens a new TCP connection for each call. [verification.md](verificat
 
 ## Scheduling under the rate limit
 
-Whenever a slot is free, the dispatcher asks `Scheduler.next_job` for a job. Work waits in three lanes, each a line of FIFO queues that take turns:
+Whenever a slot is free, the dispatcher asks `Scheduler.next_job` for a job. Work waits in three lanes, each a line of FIFO queues that take turns, one job per turn:
 
 - `live`: one queue per user and source, while it holds 32 items or fewer.
 - `bulk`: the same queues while they hold more than 32.
 - `consolidate`: one queue per user, of topics whose debounce has ended.
 
-A queue that crosses 32 moves to the back of the other lane. The queue at the head of a lane gives up one job and goes to the back. A retried job goes to the front of its own queue.
+A queue that crosses 32 moves to the back of the other lane. A retried job goes to the front of its own queue.
 
 Each `next_job` call takes the next slot of the cycle `live`, `live`, `live`, `bulk`, `bulk`, `consolidate`. If that lane has nothing ready, the call falls back in a fixed order:
 
