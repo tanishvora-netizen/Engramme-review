@@ -10,7 +10,7 @@ from aiohttp import web
 from memkit.core import cosine, embed
 
 from app.engine import Engine
-from app.model import ID_FIELDS, Event, check_id, check_storable
+from app.model import Event, check_id, check_storable
 from app.store import Store
 
 log = logging.getLogger(__name__)
@@ -130,7 +130,12 @@ async def list_memories(request: web.Request) -> web.Response:
 
 async def get_memory(request: web.Request) -> web.Response:
     state = request.app[STATE]
-    user_id, memory_id = _path(request, "user_id", "memory_id")
+    [user_id] = _path(request, "user_id")
+    memory_id = request.match_info["memory_id"]
+    try:
+        check_storable("memory_id", memory_id)
+    except ValueError as exc:
+        raise _bad_request(str(exc)) from None
     memory = await state.store.get_memory(user_id, memory_id)
     if memory is None:
         return _error(404, "not found")
@@ -153,10 +158,7 @@ def _path(request: web.Request, *names: str) -> list[str]:
     values = [request.match_info[name] for name in names]
     try:
         for name, value in zip(names, values):
-            if name in ID_FIELDS:
-                check_id(name, value)
-            else:
-                check_storable(name, value)
+            check_id(name, value)
     except ValueError as exc:
         raise _bad_request(str(exc)) from None
     return values
