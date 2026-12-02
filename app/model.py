@@ -104,7 +104,6 @@ class ItemState:
 class Action(Enum):
     IGNORE = "ignore"
     APPLY = "apply"
-    RESTORE = "restore"
 
 
 def decide_event(current: ItemState | None, version: int, policy: str) -> Action:
@@ -116,7 +115,6 @@ def decide_event(current: ItemState | None, version: int, policy: str) -> Action
     if current.forgotten_version is not None:
         if policy == PERMANENT or version <= current.forgotten_version:
             return Action.IGNORE
-        return Action.RESTORE
     return Action.APPLY
 
 

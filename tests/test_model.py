@@ -89,8 +89,8 @@ def test_parse_accepts_the_largest_bigint_version():
     (ItemState(3, None), 4, PERMANENT, Action.APPLY),
     (ItemState(3, 3), 9, PERMANENT, Action.IGNORE),
     (ItemState(3, 3), 3, RESTORES, Action.IGNORE),
-    (ItemState(3, 3), 4, RESTORES, Action.RESTORE),
-    (ItemState(0, 0), 1, RESTORES, Action.RESTORE),
+    (ItemState(3, 3), 4, RESTORES, Action.APPLY),
+    (ItemState(0, 0), 1, RESTORES, Action.APPLY),
     (ItemState(0, 0), 1, PERMANENT, Action.IGNORE),
 ])
 def test_decide_event_matches_reference(current, version, policy, expected):
