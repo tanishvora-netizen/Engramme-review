@@ -58,7 +58,7 @@ def crash_stress(run: Run) -> None:
     to_delete = run.rng.sample(sorted(items), len(items) // 5)
     disconnected = (users[0], run.rng.choice(SOURCES))
 
-    kills = [0]
+    kills = 0
     killer_errors: list[Exception] = []
     write_errors: list[BaseException] = []
     # Set when the writes end, or as soon as the kill thread fails: a failed restart can leave the
@@ -66,11 +66,12 @@ def crash_stress(run: Run) -> None:
     settled = threading.Event()
 
     def killer() -> None:
+        nonlocal kills
         try:
             for _ in range(KILLS):
                 time.sleep(run.rng.uniform(1.0, 3.0))
                 run.ctx.procs.kill()
-                kills[0] += 1
+                kills += 1
                 time.sleep(0.3)
                 run.ctx.procs.start()
         except Exception as exc:
@@ -102,10 +103,10 @@ def crash_stress(run: Run) -> None:
     settled.wait()
     killer_thread.join()
     for exc in killer_errors:
-        run.problem(f"the kill thread failed after {kills[0]} of {KILLS} kills: {exc!r}")
+        run.problem(f"the kill thread failed after {kills} of {KILLS} kills: {exc!r}")
     if write_errors:
         raise write_errors[0]
-    run.metrics["kills"] = str(kills[0])
+    run.metrics["kills"] = str(kills)
     if killer_errors:
         return
     if not run.service.wait_healthy(120):

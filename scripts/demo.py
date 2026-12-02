@@ -591,7 +591,12 @@ async def crash(service: Service) -> None:
     caption("Restart the app" + ("; the sender keeps retrying the writes it has not had a 2xx for" if sending else ""))
     restarted_at = time.time()
     await compose("up", "-d", "app")
-    await wait_until("GET /v1/health to return 200", healthy(service))
+
+    async def unhealthy() -> str | None:
+        status = await service.health()
+        return None if status == "200" else f"health answered {status}"
+
+    await wait_until("GET /v1/health to return 200", unhealthy)
     recovered = await recovery_log_line(restarted_at)
     if recovered:
         note(f"app log, counting every user's work: {recovered}")
@@ -621,14 +626,6 @@ async def crash(service: Service) -> None:
         f"all {len(before_kill):,} items acknowledged before the kill are in memory, and the memories of all "
         f"{CRASH_ITEMS:,} items ({atomics} atomic, {len(memories) - atomics} summaries) match the reference model"
     )
-
-
-def healthy(service: Service) -> Check:
-    async def check() -> str | None:
-        status = await service.health()
-        return None if status == "200" else f"health answered {status}"
-
-    return check
 
 
 async def compose(*args: str) -> None:
