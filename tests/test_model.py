@@ -5,6 +5,7 @@ from harness_lib.scenarios import SCENARIOS, Run
 from harness_lib.workload import SOURCES
 
 from app.model import (
+    ID_FIELDS,
     PERMANENT,
     RESTORES,
     Action,
@@ -18,8 +19,6 @@ from app.model import (
     summary_id,
 )
 from tests.helpers import INVALID_IDS, VALID_IDS
-
-ID_FIELDS = ("user_id", "source_id", "item_id")
 
 
 def upsert(**patch) -> dict:

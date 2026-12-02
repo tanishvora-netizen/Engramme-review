@@ -24,7 +24,7 @@ from app.store import Store
 
 log = logging.getLogger(__name__)
 
-WARN_AFTER_FAILURES = 8  # by then the backoff is at its 2 s cap: the sidecar is likely down
+WARN_AFTER_FAILURES = 8  # failures in a row before a warning: of sidecar calls (an outage), or of one job
 
 
 class Engine:
@@ -36,7 +36,8 @@ class Engine:
         self._inflight = 0  # jobs holding a slot
         self._backing_off = 0  # jobs sleeping before a retry: no slot, and in no queue
         self._failures: dict[Job, int] = {}  # failed attempts in a row, per job
-        self._outage = False  # warned that the sidecar looks down, and no call has succeeded since
+        self._errors: dict[Job, int] = {}  # of those, the ones that failed outside the sidecar
+        self._sidecar_failures = 0  # failed sidecar calls in a row, across all jobs
         self._wake = asyncio.Event()  # set by notify_* and whenever a slot frees
         self._tasks: set[asyncio.Task] = set()
         self._rng = random.Random()
@@ -121,13 +122,10 @@ class Engine:
             self._wake.set()
         if not retry:
             self._failures.pop(job, None)
+            self._errors.pop(job, None)
             self._scheduler.done(job)
             return
         failures = self._failures[job] = self._failures.get(job, 0) + 1
-        if failures >= WARN_AFTER_FAILURES and not self._outage:
-            self._outage = True
-            log.warning("%s has failed %d times in a row; the sidecar may be down. Still retrying, with no more"
-                        " warnings until a call succeeds", job, failures)
         self._backing_off += 1
         try:
             await asyncio.sleep(backoff_delay(failures - 1, self._rng))
@@ -136,11 +134,17 @@ class Engine:
         self._scheduler.requeue_front(job, time.monotonic())
         self._wake.set()
 
+    def _sidecar_failed(self) -> None:
+        self._sidecar_failures += 1
+        if self._sidecar_failures == WARN_AFTER_FAILURES:
+            log.warning("%d sidecar calls in a row have failed; it may be down. Still retrying, with no more"
+                        " warnings until it answers", self._sidecar_failures)
+
     def _sidecar_answered(self) -> None:
-        """Ends an outage. Called after a sidecar answer, not when a job ends: a job can end without a call."""
-        if self._outage:
-            self._outage = False
-            log.warning("the sidecar is answering again")
+        """Called after every sidecar answer, a result or a 400, and only then: a job can end without a call."""
+        if self._sidecar_failures >= WARN_AFTER_FAILURES:
+            log.warning("the sidecar is answering again, after %d failed calls in a row", self._sidecar_failures)
+        self._sidecar_failures = 0
 
     async def _attempt(self, job: Job) -> bool:
         """Run the job once. Returns True if it failed and should be retried."""
@@ -149,14 +153,19 @@ class Engine:
                 await self._extract(job.key)
             else:
                 await self._consolidate(job.user_id, job.topic)
-        except RetryableError as exc:
+        except RetryableError as exc:  # only the sidecar client raises it
+            self._sidecar_failed()
             log.debug("%s will retry: %s", job, exc)
             return True
         except InvalidRequestError as exc:
             self._sidecar_answered()
             log.error("%s dropped: the sidecar rejected its input: %s", job, exc)
-        except Exception:
+        except Exception as exc:
             log.exception("%s failed unexpectedly; will retry", job)
+            errors = self._errors[job] = self._errors.get(job, 0) + 1
+            if errors == WARN_AFTER_FAILURES:
+                log.warning("%s keeps failing: %d errors outside the sidecar since it last succeeded, the last a %s;"
+                            " still retrying", job, errors, type(exc).__name__)
             return True
         return False
 

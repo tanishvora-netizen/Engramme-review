@@ -228,25 +228,75 @@ async def test_drain_waits_for_jobs_backing_off(store):
         await sidecar.close()
 
 
-async def test_outage_warns_once_and_once_on_recovery(store, sidecar_url, caplog, monkeypatch):
+class ScriptedSidecar:
+    """A local stand-in for the sidecar. Call n fails with a RetryableError if script[n] is "F"; any
+    other call answers at once with memkit's own result. Nothing awaits, so the engine sees the
+    outcomes in call order."""
+
+    def __init__(self, script: str):
+        self.script, self.calls = script, 0
+
+    def _next(self):
+        n, self.calls = self.calls, self.calls + 1
+        if self.script[n:n + 1] == "F":
+            raise RetryableError("503 scripted")
+
+    async def extract(self, content):
+        self._next()
+        return extract_locally(content)
+
+    async def consolidate(self, facts):
+        self._next()
+        return core.consolidate([core.AtomicMemory(f.fact_key, f.topic, f.text) for f in facts]).text
+
+
+def warnings_in(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "app.engine" and r.levelno == logging.WARNING]
+
+
+async def test_each_sidecar_outage_warns_once_and_once_on_recovery(store, caplog, monkeypatch):
     monkeypatch.setattr("app.engine.backoff_delay", lambda attempt, rng: 0.0)
-    await admin_config(sidecar_url, failure_rate=0.0)
-    items = make_items(seed=8, users=1, per_user=5)
-    sidecar = SidecarClient(sidecar_url)
-    try:
-        # Enough failed calls for every item's job to pass the threshold.
-        down = FailingSidecar(sidecar, 3 * len(items) * WARN_AFTER_FAILURES, RetryableError("503 down"))
-        engine = Engine(store, down, Scheduler())
-        with caplog.at_level(logging.WARNING, logger="app.engine"):
-            async with running(engine):
-                await ingest_all(store, engine, items)
-                assert await engine.drain(30)
-    finally:
-        await sidecar.close()
+    items = make_items(seed=8, users=2, per_user=15)
+    # Flaky first: 7 failures, then an answer, so every job fails many times but no 8 calls in a row
+    # do. Then two outages, with a few answers between them.
+    n = WARN_AFTER_FAILURES
+    sidecar = ScriptedSidecar(("F" * (n - 1) + "S") * 20 + "F" * 5 * n + "S" * 5 + "F" * 5 * n)
+    engine = Engine(store, sidecar, Scheduler())
+    with caplog.at_level(logging.WARNING, logger="app.engine"):
+        async with running(engine):
+            await ingest_all(store, engine, items)
+            assert await engine.drain(30)
+    assert sidecar.calls > len(sidecar.script)   # the whole script ran
     await assert_converged(store, items)
-    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warnings) == 2, warnings
-    assert "sidecar may be down" in warnings[0] and "sidecar is answering again" in warnings[1]
+    warnings = warnings_in(caplog)
+    assert len(warnings) == 4, warnings
+    assert all("sidecar calls in a row have failed" in w for w in warnings[0::2]), warnings
+    assert all("sidecar is answering again" in w for w in warnings[1::2]), warnings
+
+
+async def test_a_job_failing_outside_the_sidecar_is_stuck_not_an_outage(store, caplog, monkeypatch):
+    monkeypatch.setattr("app.engine.backoff_delay", lambda attempt, rng: 0.0)
+    items = make_items(seed=9, users=1, per_user=5)
+    stuck, fails = next(iter(items)), 3 * WARN_AFTER_FAILURES
+    commit = store.commit_extraction
+
+    async def failing_commit(key, *args):
+        nonlocal fails
+        if key == stuck and fails:
+            fails -= 1
+            raise ConnectionResetError("the database went away")
+        return await commit(key, *args)
+
+    monkeypatch.setattr(store, "commit_extraction", failing_commit)
+    engine = Engine(store, ScriptedSidecar(""), Scheduler())   # every sidecar call answers
+    with caplog.at_level(logging.WARNING, logger="app.engine"):
+        async with running(engine):
+            await ingest_all(store, engine, items)
+            assert await engine.drain(30)
+    assert fails == 0
+    await assert_converged(store, items)
+    [warning] = warnings_in(caplog)
+    assert "keeps failing" in warning and repr(stuck) in warning and "ConnectionResetError" in warning
 
 
 class DueNowScheduler(Scheduler):
