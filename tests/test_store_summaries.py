@@ -20,7 +20,8 @@ async def drop_all_facts(store, key, version: int) -> None:
 
 
 async def test_summary_lineage_is_union_of_members(store):
-    await seed(store, ("u1", "gmail", "i1"), A, B); await seed(store, ("u1", "gcal", "i2"), C)
+    await seed(store, ("u1", "gmail", "i1"), A, B)
+    await seed(store, ("u1", "gcal", "i2"), C)
     st = await store.load_topic("u1", ATLAS)
     assert [f.text for f in st.facts] == by_key(A, B, C) and st.summary_keys is None and st.gen > 0
     assert await store.commit_topic("u1", ATLAS, st.gen, keys(st), SUMMARY)
@@ -49,7 +50,8 @@ async def test_newer_mark_keeps_topic_dirty(store):
 
 
 async def test_losing_a_member_deletes_summary_in_same_transaction(store):
-    await seed(store, ("u1", "gmail", "i1"), A, B); await seed(store, ("u1", "gcal", "i2"), C)
+    await seed(store, ("u1", "gmail", "i1"), A, B)
+    await seed(store, ("u1", "gcal", "i2"), C)
     await summarize(store)
     await drop_all_facts(store, ("u1", "gcal", "i2"), 2)
     assert not summaries(await store.visible_memories("u1"))
@@ -59,7 +61,8 @@ async def test_losing_a_member_deletes_summary_in_same_transaction(store):
 
 
 async def test_below_three_facts_deletes_summary(store):
-    await seed(store, ("u1", "gmail", "i1"), A, B); await seed(store, ("u1", "gcal", "i2"), C)
+    await seed(store, ("u1", "gmail", "i1"), A, B)
+    await seed(store, ("u1", "gcal", "i2"), C)
     await summarize(store)
     await drop_all_facts(store, ("u1", "gcal", "i2"), 2)
     st = await store.load_topic("u1", ATLAS)
@@ -70,7 +73,8 @@ async def test_below_three_facts_deletes_summary(store):
 
 async def test_summary_fields_get_memory_and_load_topic(store):
     assert await store.load_topic("u1", ATLAS) == TopicState(facts=(), summary_keys=None, gen=0)
-    await seed(store, ("u1", "gmail", "i1"), A, B); await seed(store, ("u1", "gcal", "i2"), C)
+    await seed(store, ("u1", "gmail", "i1"), A, B)
+    await seed(store, ("u1", "gcal", "i2"), C)
     st = await summarize(store)
     memories = await store.visible_memories("u1")
     [summ] = summaries(memories)
@@ -112,7 +116,8 @@ async def test_rebuild_replaces_summary_in_place(store):
 
 
 async def test_summary_visibility_follows_live_backers(store):
-    await seed(store, ("u1", "gmail", "i1"), A, B); await seed(store, ("u1", "gcal", "i2"), C)
+    await seed(store, ("u1", "gmail", "i1"), A, B)
+    await seed(store, ("u1", "gcal", "i2"), C)
     await seed(store, ("u1", "gdrive", "i3"), A)
     await summarize(store)
     sid = summary_id("u1", ATLAS)
@@ -126,7 +131,8 @@ async def test_summary_visibility_follows_live_backers(store):
 
 
 async def test_below_three_visible_deletes_a_hidden_summary(store):
-    await seed(store, ("u1", "gmail", "i1"), A, B); await seed(store, ("u1", "gcal", "i2"), C)
+    await seed(store, ("u1", "gmail", "i1"), A, B)
+    await seed(store, ("u1", "gcal", "i2"), C)
     await summarize(store)
     await store.set_connected("u1", "gcal", False)
     st = await store.load_topic("u1", ATLAS)
@@ -170,7 +176,8 @@ async def test_a_summary_needs_three_members_even_on_an_existing_table(pg):
     with pytest.raises(asyncpg.CheckViolationError):
         await pg.execute(insert, ["a", "b"])
     await pg.execute("ALTER TABLE summaries DROP CONSTRAINT summaries_min_members")
-    await ensure_schema(pg); await ensure_schema(pg)
+    await ensure_schema(pg)
+    await ensure_schema(pg)
     with pytest.raises(asyncpg.CheckViolationError):
         await pg.execute(insert, ["a", "b"])
     await pg.execute(insert, ["a", "b", "c"])

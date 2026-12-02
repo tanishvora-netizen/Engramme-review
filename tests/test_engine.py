@@ -7,7 +7,7 @@ from memkit import core
 from app.engine import OUTAGE_AFTER_FAILURES, STUCK_AFTER_ERRORS, Engine
 from app.model import Fact
 from app.scheduler import Scheduler
-from app.sidecar import InvalidRequestError, RetryableError, SidecarClient
+from app.sidecar import InvalidRequestError, RetryableError
 from tests.helpers import (
     A,
     B,
@@ -22,6 +22,7 @@ from tests.helpers import (
     problems,
     running,
     seed,
+    sidecar_client,
 )
 
 
@@ -43,7 +44,7 @@ def extract_locally(content: str) -> list[Fact]:
 
 
 class FailingSidecar:
-    def __init__(self, real: SidecarClient, failures: int, exc: Exception):
+    def __init__(self, real, failures: int, exc: Exception):
         self.real, self.failures, self.exc = real, failures, exc
 
     def _maybe_fail(self):
@@ -99,14 +100,11 @@ async def test_recover_picks_up_pending_work(store, sidecar_url):
     assert {u for u, _ in await store.dirty_topics()} == {"t4-u0"}
     assert {k[0] for k in await store.pending_items()} == {"t4-u1"}
 
-    sidecar = SidecarClient(sidecar_url)
-    try:
+    async with sidecar_client(sidecar_url) as sidecar:
         engine = Engine(store, sidecar, Scheduler())
         await engine.recover()
         async with running(engine):
             assert await engine.drain(30)
-    finally:
-        await sidecar.close()
     await assert_converged(store, items)
 
 
@@ -182,14 +180,11 @@ async def test_converges_after_forget_and_disconnect(engine, store):
 async def test_unexpected_exception_is_retried_and_dispatcher_survives(store, sidecar_url, caplog):
     await admin_config(sidecar_url, failure_rate=0.0)
     items = make_items(seed=7, users=1, per_user=10)
-    sidecar = SidecarClient(sidecar_url)
-    try:
+    async with sidecar_client(sidecar_url) as sidecar:
         engine = Engine(store, FailingSidecar(sidecar, 5, RuntimeError("boom")), Scheduler())
         async with running(engine):
             await ingest_all(store, engine, items)
             assert await engine.drain(30)
-    finally:
-        await sidecar.close()
     await assert_converged(store, items)
     assert "boom" in caplog.text
 
@@ -209,14 +204,11 @@ async def test_invalid_request_drops_the_job(store, caplog):
 async def test_drain_waits_for_jobs_backing_off(store):
     key = ("u1", "gmail", "i1")
     await store.ingest(ev(key, 1, content=A))
-    sidecar = SidecarClient("http://127.0.0.1:1")
-    try:
+    async with sidecar_client("http://127.0.0.1:1") as sidecar:
         engine = Engine(store, sidecar, Scheduler())
         async with running(engine):
             engine.notify_item(key)
             assert not await engine.drain(1.0)
-    finally:
-        await sidecar.close()
 
 
 class ScriptedSidecar:

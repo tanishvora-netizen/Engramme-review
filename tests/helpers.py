@@ -4,14 +4,18 @@ import asyncio
 import contextlib
 import os
 import random
+import secrets
+import socket
 
 import aiohttp
+import asyncpg
 from harness_lib.checks import compare_user
 from harness_lib.reference import expected_state
 from harness_lib.workload import SOURCES, Workload
 from memkit import core
 
 from app.model import Event, Fact, ItemKey, Memory
+from app.sidecar import SidecarClient
 from app.store import TopicState
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "postgres://postgres:test@localhost:5433/postgres")
@@ -44,8 +48,7 @@ def key_of(text: str) -> str:
 
 
 def ev(key: ItemKey, version: int, kind: str = "upsert", content: str | None = None) -> Event:
-    user_id, source_id, item_id = key
-    return Event(user_id, source_id, item_id, version, kind, content)
+    return Event(*key, version, kind, content)
 
 
 async def seed(store, key: ItemKey, *texts: str, version: int = 1):
@@ -71,25 +74,22 @@ def summaries(memories: list[Memory]) -> list[Memory]:
     return [m for m in memories if m.kind == "summary"]
 
 
+async def _admin(method: str, url: str, body: dict | None = None) -> dict:
+    async with aiohttp.ClientSession() as s, s.request(method, url, json=body) as r:
+        assert r.status == 200, await r.text()
+        return await r.json()
+
+
 async def admin_config(url: str, **changes) -> dict:
-    async with aiohttp.ClientSession() as s:
-        async with s.post(f"{url}/admin/config", json=changes) as r:
-            assert r.status == 200, await r.text()
-            return await r.json()
+    return await _admin("POST", f"{url}/admin/config", changes)
 
 
 async def admin_stats(url: str) -> dict:
-    async with aiohttp.ClientSession() as s:
-        async with s.get(f"{url}/admin/stats") as r:
-            assert r.status == 200, await r.text()
-            return await r.json()
+    return await _admin("GET", f"{url}/admin/stats")
 
 
 async def admin_reset_stats(url: str) -> dict:
-    async with aiohttp.ClientSession() as s:
-        async with s.post(f"{url}/admin/stats/reset", json={}) as r:
-            assert r.status == 200, await r.text()
-            return await r.json()
+    return await _admin("POST", f"{url}/admin/stats/reset", {})
 
 
 def problems(user_id: str, live_items: dict[ItemKey, str], memories: list[Memory]) -> list[str]:
@@ -120,3 +120,30 @@ async def running(engine):
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+
+
+@contextlib.asynccontextmanager
+async def sidecar_client(url: str, **kwargs):
+    client = SidecarClient(url, **kwargs)
+    try:
+        yield client
+    finally:
+        await client.close()
+
+
+@contextlib.asynccontextmanager
+async def fresh_schema():
+    schema = "t_" + secrets.token_hex(8)
+    admin = await asyncpg.connect(TEST_DATABASE_URL)
+    await admin.execute(f"CREATE SCHEMA {schema}")
+    try:
+        yield schema, admin
+    finally:
+        await admin.execute(f"DROP SCHEMA {schema} CASCADE")
+        await admin.close()
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]

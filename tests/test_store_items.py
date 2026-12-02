@@ -18,24 +18,23 @@ async def test_new_upsert_is_pending_and_duplicates_are_noops(store):
 
 async def test_same_fact_from_two_sources_is_one_memory(store):
     for k in [("u1", "gmail", "i1"), ("u1", "gcal", "i2")]:
-        await store.ingest(ev(k, 1, content=A))
-        await store.commit_extraction(k, 1, facts(A))
+        await seed(store, k, A)
     [m] = await store.visible_memories("u1")
     assert m.kind == "atomic" and set(m.items) == {("gmail", "i1"), ("gcal", "i2")}
 
 
 async def test_edit_keeps_ids_of_unchanged_facts(store):
     k = ("u1", "gmail", "i1")
-    await store.ingest(ev(k, 1, content=f"{A} {B}")); await store.commit_extraction(k, 1, facts(A, B))
+    await seed(store, k, A, B)
     ids = {m.text: m.id for m in await store.visible_memories("u1")}
-    await store.ingest(ev(k, 2, content=f"{A} {C}")); r = await store.commit_extraction(k, 2, facts(A, C))
+    r = await seed(store, k, A, C, version=2)
     after = {m.text: m.id for m in await store.visible_memories("u1")}
     assert after[A] == ids[A] and B not in after and C in after and r.applied
 
 
 async def test_unchanged_facts_mark_nothing_dirty(store):
     k = ("u1", "gmail", "i1")
-    await store.ingest(ev(k, 1, content=A)); await store.commit_extraction(k, 1, facts(A))
+    await seed(store, k, A)
     await store.ingest(ev(k, 2, content=A + " Thanks for the update."))
     r = await store.commit_extraction(k, 2, facts(A))
     assert r.applied and r.dirty_topics == frozenset()
@@ -43,14 +42,15 @@ async def test_unchanged_facts_mark_nothing_dirty(store):
 
 async def test_stale_extraction_is_discarded(store):
     k = ("u1", "gmail", "i1")
-    await store.ingest(ev(k, 1, content=A)); await store.ingest(ev(k, 2, content=B))
+    await store.ingest(ev(k, 1, content=A))
+    await store.ingest(ev(k, 2, content=B))
     r = await store.commit_extraction(k, 1, facts(A))
     assert not r.applied and r.still_pending and await store.visible_memories("u1") == []
 
 
 async def test_upstream_delete_removes_facts_now_and_orders_versions(store):
     k = ("u1", "gmail", "i1")
-    await store.ingest(ev(k, 1, content=A)); await store.commit_extraction(k, 1, facts(A))
+    await seed(store, k, A)
     r = await store.ingest(ev(k, 2, kind="delete"))
     assert not r.pending and r.dirty_topics and await store.visible_memories("u1") == []
     assert not (await store.ingest(ev(k, 1, content=A))).pending
@@ -207,7 +207,8 @@ async def test_concurrent_add_and_remove_of_a_shared_fact_keeps_it(store):
         u = f"u{n}"
         k1, k2 = (u, "gmail", "i1"), (u, "gcal", "i2")
         await seed(store, k1, A)
-        await store.ingest(ev(k1, 2, content="Nothing to see.")); await store.ingest(ev(k2, 1, content=A))
+        await store.ingest(ev(k1, 2, content="Nothing to see."))
+        await store.ingest(ev(k2, 1, content=A))
         await asyncio.gather(store.commit_extraction(k1, 2, []), store.commit_extraction(k2, 1, facts(A)))
         [m] = await store.visible_memories(u)
         assert m.items == (("gcal", "i2"),)

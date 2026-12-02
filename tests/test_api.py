@@ -2,12 +2,10 @@ import asyncio
 import contextlib
 import json
 import secrets
-import socket
 import time
 from urllib.parse import quote, urlencode, urlsplit
 
 import aiohttp
-import asyncpg
 import pytest
 
 from app.__main__ import serve
@@ -16,7 +14,19 @@ from app.config import Config
 from app.db import create_pool
 from app.engine import Engine
 from app.model import PERMANENT
-from tests.helpers import A, B, C, D, INVALID_IDS, TEST_DATABASE_URL, VALID_IDS, seed, summarize
+from tests.helpers import (
+    A,
+    B,
+    C,
+    D,
+    INVALID_IDS,
+    TEST_DATABASE_URL,
+    VALID_IDS,
+    free_port,
+    fresh_schema,
+    seed,
+    summarize,
+)
 
 ITEM = ("u1", "gmail", "i1")
 BASE = {"user_id": "u1", "source_id": "gmail", "item_id": "i1", "version": 1, "kind": "upsert",
@@ -246,12 +256,6 @@ async def test_health_is_503_until_ready(unready_client):
     assert r.status == 200 and await r.json() == {"ok": True}
 
 
-def free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 def dsn_via(port: int, **query: str) -> str:
     url = urlsplit(TEST_DATABASE_URL)
     return url._replace(netloc=f"{url.username}:{url.password}@127.0.0.1:{port}", query=urlencode(query)).geturl()
@@ -311,18 +315,6 @@ async def wait_for_status(http: aiohttp.ClientSession, url: str, status: int, ti
                 break
         await asyncio.sleep(0.05)
     return seen
-
-
-@contextlib.asynccontextmanager
-async def fresh_schema():
-    schema = "t_" + secrets.token_hex(8)
-    admin = await asyncpg.connect(TEST_DATABASE_URL)
-    await admin.execute(f"CREATE SCHEMA {schema}")
-    try:
-        yield schema, admin
-    finally:
-        await admin.execute(f"DROP SCHEMA {schema} CASCADE")
-        await admin.close()
 
 
 async def test_startup_answers_503_until_the_database_is_up(sidecar_url):

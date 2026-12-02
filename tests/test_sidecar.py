@@ -7,22 +7,19 @@ import time
 import pytest
 from aiohttp import web
 
-from app.sidecar import InvalidRequestError, RetryableError, SidecarClient, backoff_delay
-from tests.helpers import A, B, C, admin_config, admin_reset_stats, admin_stats, facts
+from app.sidecar import InvalidRequestError, RetryableError, backoff_delay
+from tests.helpers import A, B, C, admin_config, admin_reset_stats, admin_stats, facts, sidecar_client
 
 
 async def test_extract_and_consolidate(sidecar_url):
     await admin_config(sidecar_url, failure_rate=0.0)
-    c = SidecarClient(sidecar_url)
-    try:
+    async with sidecar_client(sidecar_url) as c:
         [f] = await c.extract("Ana is leading the Atlas project. Thanks for the update.")
         assert f.topic == "project:atlas" and f.text == "Ana is leading the Atlas project."
         three = await c.extract(
             "Ana joined the Atlas project. Ben joined the Atlas project. The Atlas project deadline is March 3."
         )
         assert (await c.consolidate(three)).startswith("Project Atlas: ")
-    finally:
-        await c.close()
 
 
 async def test_calls_do_not_wait_for_a_delayed_ack(sidecar_url):
@@ -33,75 +30,54 @@ async def test_calls_do_not_wait_for_a_delayed_ack(sidecar_url):
     This guards the regression only on Linux, whose delayed ACK causes the stall (the app runs
     on Linux in Docker). Where the delayed ACK is shorter or absent, it passes either way."""
     await admin_config(sidecar_url, latency_min_ms=0, latency_max_ms=0, failure_rate=0.0)
-    c = SidecarClient(sidecar_url)
     took = []
-    try:
+    async with sidecar_client(sidecar_url) as c:
         for _ in range(20):
             started = time.perf_counter()
             await c.extract("Ana is leading the Atlas project.")
             took.append(time.perf_counter() - started)
-    finally:
-        await c.close()
     assert statistics.median(took) < 0.02, took
 
 
 async def test_transient_failures_are_retryable(sidecar_url):
     await admin_config(sidecar_url, failure_rate=1.0)
-    c = SidecarClient(sidecar_url)
-    try:
+    async with sidecar_client(sidecar_url) as c:
         with pytest.raises(RetryableError):
             await c.extract("x")
-    finally:
-        await c.close()
 
 
 async def test_rate_limit_is_retryable(sidecar_url):
     await admin_config(sidecar_url, max_concurrency=0)
-    c = SidecarClient(sidecar_url)
-    try:
+    async with sidecar_client(sidecar_url) as c:
         with pytest.raises(RetryableError):
             await c.extract("x")
-    finally:
-        await c.close()
 
 
 async def test_bad_input_is_invalid(sidecar_url):
-    c = SidecarClient(sidecar_url)
-    try:
+    async with sidecar_client(sidecar_url) as c:
         with pytest.raises(InvalidRequestError):
             await c.consolidate([])
-    finally:
-        await c.close()
 
 
 async def test_unreachable_is_retryable():
-    c = SidecarClient("http://127.0.0.1:1")
-    try:
+    async with sidecar_client("http://127.0.0.1:1") as c:
         with pytest.raises(RetryableError):
             await c.extract("x")
-    finally:
-        await c.close()
 
 
 async def test_timeout_is_retryable(sidecar_url):
     await admin_config(sidecar_url, latency_min_ms=500, latency_max_ms=500)
-    c = SidecarClient(sidecar_url, timeout_s=0.1)
-    try:
+    async with sidecar_client(sidecar_url, timeout_s=0.1) as c:
         with pytest.raises(RetryableError):
             await c.extract("x")
-    finally:
-        await c.close()
 
 
 async def test_keeps_max_inflight_calls_in_flight(sidecar_url):
     await admin_config(sidecar_url, max_concurrency=1000, latency_min_ms=500, latency_max_ms=500, failure_rate=0.0)
     await admin_reset_stats(sidecar_url)
     n = 100
-    c = SidecarClient(sidecar_url, max_inflight=n)
-    try:
+    async with sidecar_client(sidecar_url, max_inflight=n) as c:
         await asyncio.gather(*(c.extract("x") for _ in range(n)))
-    finally:
-        await c.close()
     assert (await admin_stats(sidecar_url))["peak_concurrency"] >= n
 
 
@@ -148,13 +124,9 @@ async def stub_sidecar(body: bytes):
     ],
 )
 async def test_malformed_response_is_retryable(call, body):
-    async with stub_sidecar(body) as url:
-        c = SidecarClient(url)
-        try:
-            with pytest.raises(RetryableError):
-                if call == "extract":
-                    await c.extract("x")
-                else:
-                    await c.consolidate(facts(A, B, C))
-        finally:
-            await c.close()
+    async with stub_sidecar(body) as url, sidecar_client(url) as c:
+        with pytest.raises(RetryableError):
+            if call == "extract":
+                await c.extract("x")
+            else:
+                await c.consolidate(facts(A, B, C))

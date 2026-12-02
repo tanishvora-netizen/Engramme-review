@@ -211,13 +211,17 @@ def test_add_while_running_requeues_after_done():
 
 
 def test_debounce_quiet_and_max_wait():
-    s = Scheduler(); s.mark_topic("u", "t", 0.0)
+    s = Scheduler()
+    s.mark_topic("u", "t", 0.0)
     assert s.next_job(0.4) is None and s.next_job(0.5) == ConsolidateJob("u", "t")
     s.done(ConsolidateJob("u", "t"))
     t = 10.0
     while t < 14.9:
-        s.mark_topic("u", "t", t); assert s.next_job(t) is None; t += 0.1
-    s.mark_topic("u", "t", 15.0); assert s.next_job(15.0) == ConsolidateJob("u", "t")
+        s.mark_topic("u", "t", t)
+        assert s.next_job(t) is None
+        t += 0.1
+    s.mark_topic("u", "t", 15.0)
+    assert s.next_job(15.0) == ConsolidateJob("u", "t")
 
 
 def test_mark_after_ready_restarts_quiet_period():

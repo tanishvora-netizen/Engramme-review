@@ -13,7 +13,8 @@ async def assert_forgotten(store, key) -> None:
 
 
 async def test_forget_one_of_two_backers_keeps_fact(store):
-    await seed(store, ("u1", "gmail", "i1"), A); await seed(store, ("u1", "gcal", "i2"), A)
+    await seed(store, ("u1", "gmail", "i1"), A)
+    await seed(store, ("u1", "gcal", "i2"), A)
     [before] = await store.visible_memories("u1")
     assert await store.forget_item(("u1", "gmail", "i1")) == frozenset({ATLAS})
     [after] = await store.visible_memories("u1")
@@ -21,7 +22,8 @@ async def test_forget_one_of_two_backers_keeps_fact(store):
 
 
 async def test_forget_last_backer_removes_fact_and_summary_immediately(store, pg):
-    await seed(store, ("u1", "gmail", "i1"), A, B); await seed(store, ("u1", "gcal", "i2"), C)
+    await seed(store, ("u1", "gmail", "i1"), A, B)
+    await seed(store, ("u1", "gcal", "i2"), C)
     await summarize(store)
     assert await store.forget_item(("u1", "gcal", "i2")) == frozenset({ATLAS})
     vis = await store.visible_memories("u1")
@@ -59,7 +61,8 @@ async def test_restores_policy_accepts_newer_version(restoring_store):
 
 async def test_forget_during_extraction_discards_result(store):
     k = ("u1", "gmail", "i1")
-    await store.ingest(ev(k, 1, content=A)); await store.forget_item(k)
+    await store.ingest(ev(k, 1, content=A))
+    await store.forget_item(k)
     r = await store.commit_extraction(k, 1, facts(A))
     assert not r.applied and not r.still_pending
     assert await store.visible_memories("u1") == [] and await store.load_for_extraction(k) is None
@@ -115,7 +118,8 @@ async def test_edit_and_forget_end_forgotten_in_either_commit_order(store, pg):
 
 
 async def test_disconnect_hides_and_connect_restores(store):
-    await seed(store, ("u1", "gmail", "i1"), A, B); await seed(store, ("u1", "gcal", "i2"), B, C)
+    await seed(store, ("u1", "gmail", "i1"), A, B)
+    await seed(store, ("u1", "gcal", "i2"), B, C)
     await summarize(store)
     dirty = await store.set_connected("u1", "gmail", False)
     vis = await store.visible_memories("u1")
@@ -136,12 +140,14 @@ async def test_disconnect_before_first_event_sticks(store):
 
 
 async def test_items_of_disconnected_sources_stay_pending(store):
-    await store.set_connected("u1", "gmail", False); await store.ingest(ev(("u1", "gmail", "i1"), 1, content=A))
+    await store.set_connected("u1", "gmail", False)
+    await store.ingest(ev(("u1", "gmail", "i1"), 1, content=A))
     assert await store.pending_items() == [("u1", "gmail", "i1")]
 
 
 async def test_disconnect_marks_every_topic_backed_by_the_source(store):
-    await seed(store, ("u1", "gmail", "i1"), A, PARIS); await seed(store, ("u1", "gcal", "i2"), B)
+    await seed(store, ("u1", "gmail", "i1"), A, PARIS)
+    await seed(store, ("u1", "gcal", "i2"), B)
     assert await store.set_connected("u1", "gmail", False) == frozenset({ATLAS, "trip:paris"})
     assert await store.set_connected("u1", "gdrive", False) == frozenset()
 

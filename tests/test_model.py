@@ -36,23 +36,20 @@ def test_parse_valid_upsert_and_delete():
 @pytest.mark.parametrize("patch", [{"version": 0}, {"version": -1}, {"version": "3"}, {"version": True},
     {"version": 1.5}, {"version": 2**63}, {"kind": "patch"}, {"content": None}, {"user_id": 7}, {"item_id": ""}])
 def test_parse_rejects(patch):
-    body = {"user_id": "u1", "source_id": "s", "item_id": "i", "version": 1, "kind": "upsert", "content": "x"} | patch
     with pytest.raises(ValueError):
-        Event.parse(body)
+        Event.parse(upsert(**patch))
 
 
 @pytest.mark.parametrize("patch", [{"content": "a\x00b"}, {"content": "lone \ud800 surrogate"},
     {"user_id": "u\x00"}, {"source_id": "\udfff"}, {"item_id": "i-\ud83d"}])
 def test_parse_rejects_text_postgres_cannot_store(patch):
-    body = {"user_id": "u1", "source_id": "s", "item_id": "i", "version": 1, "kind": "upsert", "content": "x"} | patch
     with pytest.raises(ValueError):
-        Event.parse(body)
+        Event.parse(upsert(**patch))
 
 
 def test_parse_accepts_any_other_unicode():
-    body = {"user_id": "u-é", "source_id": "s", "item_id": "i", "version": 1, "kind": "upsert",
-            "content": "Ana \U0001f469\u200d\U0001f4bb \u2028 tab\there"}
-    assert Event.parse(body).content == "Ana \U0001f469\u200d\U0001f4bb \u2028 tab\there"
+    content = "Ana \U0001f469\u200d\U0001f4bb \u2028 tab\there"
+    assert Event.parse(upsert(user_id="u-é", content=content)).content == content
 
 
 @pytest.mark.parametrize("value", VALID_IDS)
@@ -78,8 +75,7 @@ def test_parse_accepts_every_id_the_harness_generates(scenario):
 
 
 def test_parse_accepts_the_largest_bigint_version():
-    body = {"user_id": "u1", "source_id": "s", "item_id": "i", "version": 2**63 - 1, "kind": "upsert", "content": "x"}
-    assert Event.parse(body).version == 2**63 - 1
+    assert Event.parse(upsert(version=2**63 - 1)).version == 2**63 - 1
 
 
 @pytest.mark.parametrize("current,version,policy,expected", [
