@@ -14,11 +14,6 @@ def by_key(*texts: str) -> list[str]:
     return [f.text for f in sorted(facts(*texts), key=lambda f: f.fact_key)]
 
 
-async def set_connected(pg, source_id: str, connected: bool) -> None:
-    """Flip the flag the read rule uses (Task 4 adds the real disconnect and connect)."""
-    await pg.execute("UPDATE sources SET connected = $2 WHERE user_id = 'u1' AND source_id = $1", source_id, connected)
-
-
 async def drop_all_facts(store, key, version: int) -> None:
     """Edit the item so it states no fact, and commit that extraction."""
     await store.ingest(ev(key, version, content="Nothing about Atlas."))
@@ -122,28 +117,28 @@ async def test_rebuild_replaces_summary_in_place(store):
     assert set(after.items) == {("gmail", "i1"), ("gcal", "i2")}
 
 
-async def test_summary_visibility_follows_live_backers(store, pg):
+async def test_summary_visibility_follows_live_backers(store):
     await seed(store, ("u1", "gmail", "i1"), A, B); await seed(store, ("u1", "gcal", "i2"), C)
     await seed(store, ("u1", "gdrive", "i3"), A)
     await summarize(store)
     sid = summary_id("u1", ATLAS)
     assert set((await store.get_memory("u1", sid)).items) == {("gmail", "i1"), ("gcal", "i2"), ("gdrive", "i3")}
-    await set_connected(pg, "gdrive", False)                    # A keeps a live backer in gmail
+    await store.set_connected("u1", "gdrive", False)            # A keeps a live backer in gmail
     assert set((await store.get_memory("u1", sid)).items) == {("gmail", "i1"), ("gcal", "i2")}
-    await set_connected(pg, "gcal", False)                      # C has no live backer left
+    await store.set_connected("u1", "gcal", False)              # C has no live backer left
     assert await store.get_memory("u1", sid) is None and not summaries(await store.visible_memories("u1"))
-    await set_connected(pg, "gcal", True)                       # back at once, with no rebuild
+    await store.set_connected("u1", "gcal", True)               # back at once, with no rebuild
     assert len((await store.get_memory("u1", sid)).members) == 3
 
 
-async def test_below_three_visible_deletes_a_hidden_summary(store, pg):
+async def test_below_three_visible_deletes_a_hidden_summary(store):
     await seed(store, ("u1", "gmail", "i1"), A, B); await seed(store, ("u1", "gcal", "i2"), C)
     await summarize(store)
-    await set_connected(pg, "gcal", False)                      # hides C, and so the summary
+    await store.set_connected("u1", "gcal", False)              # hides C, and so the summary
     st = await store.load_topic("u1", ATLAS)
     assert [f.text for f in st.facts] == by_key(A, B) and len(st.summary_keys) == 3
     assert await store.commit_topic("u1", ATLAS, st.gen, keys(st), None)
-    await set_connected(pg, "gcal", True)
+    await store.set_connected("u1", "gcal", True)
     assert not summaries(await store.visible_memories("u1"))    # deleted, so it does not come back
     assert (await store.load_topic("u1", ATLAS)).summary_keys is None
 

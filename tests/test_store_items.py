@@ -80,7 +80,8 @@ async def test_atomic_memory_fields_and_get_memory(store):
     [m] = await store.visible_memories("u1")
     assert (m.id, m.kind, m.topic, m.text, m.fact_key, m.items, m.members) == (
         atomic_id("u1", key_of(A)), "atomic", "project:atlas", A, key_of(A), (("gmail", "i1"),), ())
-    assert len(m.embedding) == 64 and max(abs(x - y) for x, y in zip(m.embedding, embed(A))) < 1e-6
+    expected = embed(A)
+    assert len(m.embedding) == len(expected) and max(abs(x - y) for x, y in zip(m.embedding, expected)) < 1e-6
     assert await store.get_memory("u1", m.id) == m
     assert await store.get_memory("u2", m.id) is None                  # IDs are scoped by user
     assert await store.get_memory("u1", "mem_a_0000") is None and await store.get_memory("u1", "junk") is None
@@ -146,7 +147,7 @@ async def test_dirty_marks_bump_gen_and_keep_first_marked(store, pg):
 
 
 async def test_disconnected_source_is_kept_and_hidden(store, pg):     # R2: ingest never reconnects
-    await pg.execute("INSERT INTO sources (user_id, source_id, connected) VALUES ('u1', 'gmail', false)")
+    await store.set_connected("u1", "gmail", False)
     await seed(store, ("u1", "gmail", "i1"), A, B)
     await seed(store, ("u1", "gcal", "i2"), A)
     connected = dict(await pg.fetch("SELECT source_id, connected FROM sources WHERE user_id = 'u1'"))
@@ -174,13 +175,10 @@ async def test_losing_last_backer_deletes_summaries_that_contain_it(store, pg): 
     assert await pg.fetchval(count) == 0
 
 
-async def test_restores_policy_reopens_a_tombstoned_item(pg, store, restoring_store):
+async def test_restores_policy_reopens_a_tombstoned_item(store, restoring_store):
     k = ("u1", "gmail", "i1")
     await seed(store, k, A)
-    # The state a user forget leaves (Task 4 implements forget_item): facts and lineage gone, derived stale.
-    await pg.execute("UPDATE items SET forgotten_version = version, content = NULL, facts = '[]'")
-    await pg.execute("DELETE FROM backers")
-    await pg.execute("DELETE FROM atomics")
+    await store.forget_item(k)
     assert not (await restoring_store.ingest(ev(k, 1, content=A))).pending
     assert not (await store.ingest(ev(k, 2, content=B))).pending        # permanent: the tombstone wins
     assert await store.load_for_extraction(k) is None and await store.pending_items() == []

@@ -82,10 +82,22 @@ async def test_concurrent_edit_and_forget_end_forgotten(store):             # Re
             assert await store.visible_memories(k[0]) == []
 
 
-async def lock_waiters(pg, n: int) -> None:
-    """Wait (up to 5 s) until n sessions are blocked on a lock."""
+# Sessions queued behind `holder`: blocked by it, or by a session already queued behind it (a
+# second waiter on a row waits for the first waiter's tuple lock, not for the holder).
+QUEUED_BEHIND = """
+WITH RECURSIVE queued(pid) AS (
+    SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))
+    UNION
+    SELECT a.pid FROM pg_stat_activity a JOIN queued q ON q.pid = ANY(pg_blocking_pids(a.pid))
+)
+SELECT count(*) FROM queued
+"""
+
+
+async def lock_waiters(pg, holder: int, n: int) -> None:
+    """Wait (up to 5 s) until n sessions are queued behind the holder's locks."""
     async with asyncio.timeout(5):
-        while await pg.fetchval("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'") < n:
+        while await pg.fetchval(QUEUED_BEHIND, holder) < n:
             await asyncio.sleep(0.005)
 
 
@@ -99,9 +111,9 @@ async def test_edit_and_forget_end_forgotten_in_either_commit_order(store, pg): 
         async with pg.acquire() as conn, conn.transaction():
             await conn.execute("SELECT 1 FROM items WHERE user_id = $1 FOR UPDATE", k[0])
             first = asyncio.create_task(edit if edit_first else forget)
-            await lock_waiters(pg, 1)
+            await lock_waiters(pg, conn.get_server_pid(), 1)
             second = asyncio.create_task(forget if edit_first else edit)
-            await lock_waiters(pg, 2)
+            await lock_waiters(pg, conn.get_server_pid(), 2)
         await asyncio.gather(first, second)     # row lock waiters are served in arrival order
         forgotten = await pg.fetchval("SELECT forgotten_version FROM items WHERE user_id = $1", k[0])
         assert forgotten == (2 if edit_first else 1)
