@@ -24,7 +24,7 @@ measure how long a live event waits while the ingest is spread over every user a
 concentrated in one backfill. With `--probe-users` equal to `--probes`, every probe has a queue of
 its own, so no probe waits behind an earlier one.
 --rate paces the main ingest at that many events/s; without it the writers send as fast as they
-can.
+can. A paced run cannot show how fast the service ingests, so its verdict skips the ingest check.
 
 A separate process samples recall at `recall_rate` requests/s from the first event to the end
 of step 3. It is open loop (a slow reply does not delay the next request), and it is not the
@@ -410,17 +410,24 @@ class LoadTest:
 
             cpu0, t0 = time.process_time(), time.monotonic()
             stop_at = t0 + args.duration_s if args.duration_s else None
-            sender = asyncio.create_task(writer.send_all(main, args.concurrency, stop_at, args.rate))
+            sent_at: list[tuple[float, float]] = []
+
+            async def send_main() -> list[Event]:
+                acked = await writer.send_all(main, args.concurrency, stop_at, args.rate)
+                sent_at.append((time.monotonic(), time.process_time()))
+                return acked
+
+            sender = asyncio.create_task(send_main())
             probes = None
             if self.probe_users:
                 await asyncio.sleep(args.probe_start_s)
                 probes = await self.start_probes(writer, rsession, tuple(self.probe_users), amount=8_000_000)
             acked = await sender
-            t1 = time.monotonic()
+            t1, cpu1 = sent_at[0]
             self.record(acked)
             self.phases.append(("main ingest", t0, t1))
             self.out["main"] = self.ingest_summary("main ingest", writer.acks, t0, t1, len(acked),
-                                                   cpu_s=time.process_time() - cpu0)
+                                                   cpu_s=cpu1 - cpu0)
 
             last_write, n_events = t1, len(acked)
             if probes:
@@ -703,8 +710,10 @@ def verdict(results: dict) -> bool:
     main, backfill = results["main"], results.get("backfill")
     sends = [main] + ([backfill] if backfill else [])
     ack_rate = sum(p["events"] for p in sends) / sum(p["seconds"] for p in sends)
+    paced = results.get("args", {}).get("rate")
     checks: list[tuple[str, bool | None]] = [
-        (f"ingest {ack_rate:.0f} events/s acknowledged (floor 200)", ack_rate >= 200)
+        (f"ingest {ack_rate:.0f} events/s acknowledged (not gated: paced at {paced:g}/s)", None) if paced
+        else (f"ingest {ack_rate:.0f} events/s acknowledged (floor 200)", ack_rate >= 200)
     ]
     windows = results["recall_sampler"]["phases"]
     send_windows = ["main ingest"] + (["backfill"] if backfill else [])

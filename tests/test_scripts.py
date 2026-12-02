@@ -55,6 +55,17 @@ def test_load_verdict_gates_live_probes_sent_during_the_main_ingest(capsys, p95_
     assert ("PASS" if passed else "FAIL") in line
 
 
+@pytest.mark.parametrize("rate,mark,passed", [(None, "FAIL", False), (200.0, "SKIP", True)])
+def test_load_verdict_gates_ingest_only_when_the_run_is_not_paced(capsys, rate, mark, passed):
+    results = load_results({"main ingest": 500, "backfill": 500, "whole run": 1000})
+    results["main"]["seconds"] = 10.0
+    results["args"] = {"rate": rate}
+    assert verdict(results) is passed
+    line = floor_line(capsys.readouterr().out, "events/s acknowledged")
+    assert line.startswith(f"[floor] {mark}  ingest 182 events/s acknowledged")
+    assert ("paced at 200/s" in line) is (rate is not None)
+
+
 class AppNeverRestarted:
     def __init__(self):
         self.released = threading.Event()
