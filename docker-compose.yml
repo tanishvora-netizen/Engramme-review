@@ -4,6 +4,9 @@
 services:
   memkit:
     build: ./starter-kit
+    # The kit's sidecar runs Python as PID 1, which ignores SIGTERM. An init process forwards
+    # it, so `docker compose stop` and `down` do not wait 10 s and then SIGKILL the sidecar.
+    init: true
     ports:
       - "7070:7070"
     labels:
