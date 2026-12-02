@@ -6,7 +6,16 @@ items, up to 3 versions each, duplicates), then deletes and a disconnect and rec
 it SIGKILLs the app six times, so each restart finds over a thousand items still pending. Then
 it checks convergence against the harness's reference model, exactly as `crash` does.
 
-Run from the repo root with the compose stack up:  .venv/bin/python scripts/crash_stress.py [seed]
+It imports the starter kit's harness, so it needs a virtual environment with the kit installed.
+Create the one the README describes, from the repo root, with Python 3.12 or newer:
+
+    python3 -m venv .venv
+    .venv/bin/pip install -r requirements.txt -r requirements-dev.txt -e starter-kit
+
+Then run it from the repo root with the compose stack up, because it reads takehome.json and
+runs `docker compose` in the current directory. The seed defaults to 7.
+
+    .venv/bin/python scripts/crash_stress.py [seed]
 """
 
 from __future__ import annotations
@@ -42,14 +51,18 @@ def crash_stress(run: Run) -> None:
     disconnected = (users[0], run.rng.choice(SOURCES))
 
     kills = [0]
+    killer_errors: list[Exception] = []
 
     def killer() -> None:
-        for _ in range(KILLS):
-            time.sleep(run.rng.uniform(1.0, 3.0))
-            run.ctx.procs.kill()
-            kills[0] += 1
-            time.sleep(0.3)
-            run.ctx.procs.start()
+        try:
+            for _ in range(KILLS):
+                time.sleep(run.rng.uniform(1.0, 3.0))
+                run.ctx.procs.kill()
+                kills[0] += 1
+                time.sleep(0.3)
+                run.ctx.procs.start()
+        except Exception as exc:  # reported as a problem once the thread is joined
+            killer_errors.append(exc)
 
     killer_thread = threading.Thread(target=killer)
     killer_thread.start()
@@ -68,7 +81,11 @@ def crash_stress(run: Run) -> None:
         run.reference.connect(*disconnected)
     finally:
         killer_thread.join()
+        for exc in killer_errors:
+            run.problem(f"the kill thread failed after {kills[0]} of {KILLS} kills: {exc!r}")
     run.metrics["kills"] = str(kills[0])
+    if killer_errors:
+        return  # the app may be down, and the run did not do what it claims
     if not run.service.wait_healthy(120):
         run.problem("the service did not become healthy within 120s of the last restart")
         return
@@ -77,10 +94,14 @@ def crash_stress(run: Run) -> None:
 
 def main() -> int:
     seed = int(sys.argv[1]) if len(sys.argv) > 1 else 7
+    procs = ProcessControl(".")
+    if procs.unavailable_reason():  # without kill and start commands, the one reason is no docker
+        print("error: docker was not found; this script kills and restarts the app with docker compose", file=sys.stderr)
+        return 2
     ctx = Context(
         service=ServiceClient("http://localhost:8080"),
         sidecar=SidecarClient("http://localhost:7070"),
-        procs=ProcessControl("."),
+        procs=procs,
         policy=load_policy("takehome.json"),
         seed=seed,
         sidecar_defaults=dict(DEFAULT_CONFIG),
