@@ -14,6 +14,7 @@ runs `docker compose` in the current directory. The seed defaults to 7.
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 import time
@@ -46,6 +47,10 @@ def crash_stress(run: Run) -> None:
 
     kills = [0]
     killer_errors: list[Exception] = []
+    write_errors: list[BaseException] = []
+    # Set when the writes end, or as soon as the kill thread fails: a failed restart can leave the
+    # app down, and every write would then retry until its 180 s deadline.
+    settled = threading.Event()
 
     def killer() -> None:
         try:
@@ -57,26 +62,36 @@ def crash_stress(run: Run) -> None:
                 run.ctx.procs.start()
         except Exception as exc:
             killer_errors.append(exc)
+            settled.set()
+
+    def writes() -> None:
+        try:
+            run.send(sends, concurrency=16)
+            run.service.disconnect(*disconnected)
+            run.reference.disconnect(*disconnected)
+
+            def forget(key) -> None:
+                run.service.user_delete(key)
+                run.reference.user_delete(key)
+
+            with ThreadPoolExecutor(8) as pool:
+                list(pool.map(forget, to_delete))
+            run.service.connect(*disconnected)
+            run.reference.connect(*disconnected)
+        except BaseException as exc:
+            write_errors.append(exc)
+        finally:
+            settled.set()
 
     killer_thread = threading.Thread(target=killer)
     killer_thread.start()
-    try:
-        run.send(sends, concurrency=16)
-        run.service.disconnect(*disconnected)
-        run.reference.disconnect(*disconnected)
-
-        def forget(key) -> None:
-            run.service.user_delete(key)
-            run.reference.user_delete(key)
-
-        with ThreadPoolExecutor(8) as pool:
-            list(pool.map(forget, to_delete))
-        run.service.connect(*disconnected)
-        run.reference.connect(*disconnected)
-    finally:
-        killer_thread.join()
-        for exc in killer_errors:
-            run.problem(f"the kill thread failed after {kills[0]} of {KILLS} kills: {exc!r}")
+    threading.Thread(target=writes, daemon=True).start()
+    settled.wait()
+    killer_thread.join()
+    for exc in killer_errors:
+        run.problem(f"the kill thread failed after {kills[0]} of {KILLS} kills: {exc!r}")
+    if write_errors:
+        raise write_errors[0]
     run.metrics["kills"] = str(kills[0])
     if killer_errors:
         return
@@ -89,8 +104,9 @@ def crash_stress(run: Run) -> None:
 def main() -> int:
     seed = int(sys.argv[1]) if len(sys.argv) > 1 else 7
     procs = ProcessControl(".")
-    if procs.unavailable_reason():
-        print("error: docker was not found; this script kills and restarts the app with docker compose", file=sys.stderr)
+    reason = procs.unavailable_reason()
+    if reason:
+        print(f"error: cannot kill and restart the app: {reason}", file=sys.stderr)
         return 2
     ctx = Context(
         service=ServiceClient("http://localhost:8080"),
@@ -108,4 +124,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    code = main()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # A normal exit would first finish every write still queued on the harness's pool threads,
+    # each retrying for up to 180 s once a failed restart has left the app down.
+    os._exit(code)

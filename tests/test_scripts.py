@@ -1,5 +1,10 @@
-import pytest
+import threading
 
+import pytest
+from harness_lib.scenarios import Context, Run
+
+from app.model import PERMANENT
+from scripts.crash_stress import crash_stress
 from scripts.loadtest import verdict
 
 
@@ -38,3 +43,42 @@ def test_load_verdict_fails_when_main_ingest_has_no_recall_samples(capsys):
     assert not verdict(load_results({"main drain": 500, "whole run": 500}, backfill=False))
     assert "FAIL" in floor_line(capsys.readouterr().out, "main ingest (not gated, n=0)")
 
+
+class AppNeverRestarted:
+    def __init__(self):
+        self.released = threading.Event()
+
+    def send_event(self, event):
+        self.released.wait()
+
+    def user_delete(self, key):
+        self.released.wait()
+
+    def disconnect(self, user_id, source_id):
+        self.released.wait()
+
+    def connect(self, user_id, source_id):
+        self.released.wait()
+
+
+class RestartFails:
+    def kill(self):
+        pass
+
+    def start(self):
+        raise RuntimeError("docker compose up failed")
+
+
+def test_crash_stress_stops_when_a_restart_fails():
+    service = AppNeverRestarted()
+    ctx = Context(service=service, sidecar=None, procs=RestartFails(), policy=PERMANENT, seed=7,
+                  sidecar_defaults={}, log=print)
+    run = Run(ctx, "crash-stress")
+    stress = threading.Thread(target=crash_stress, args=(run,), daemon=True)
+    try:
+        stress.start()
+        stress.join(15)
+        assert not stress.is_alive(), "crash_stress kept waiting on writes to an app that was never restarted"
+    finally:
+        service.released.set()
+    assert run.problems == ["the kill thread failed after 1 of 6 kills: RuntimeError('docker compose up failed')"]
