@@ -142,10 +142,6 @@ async def _load_topic(conn: asyncpg.Connection | asyncpg.Pool, user_id: str, top
     )
 
 
-def _dump_facts(facts: Iterable[Fact]) -> str:
-    return json.dumps([f.to_dict() for f in facts])
-
-
 def _load_facts(raw: str) -> list[Fact]:
     return [Fact.from_dict(d) for d in json.loads(raw)]
 
@@ -163,15 +159,15 @@ async def _ensure_source(conn: asyncpg.Connection, user_id: str, source_id: str)
 
 class Store:
     def __init__(self, pool: asyncpg.Pool, policy: str):
-        self.pool = pool
-        self.policy = policy
+        self._pool = pool
+        self._policy = policy
 
     async def ingest(self, event: Event) -> IngestResult:
         """POST /v1/events in one transaction. An upsert only stores the content (the item is
         then pending); a delete removes the item's facts now."""
         user_id, source_id, item_id = key = event.key
         is_delete = event.kind == "delete"
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self._pool.acquire() as conn, conn.transaction():
             if is_delete:
                 await _lock_user(conn, user_id)
             inserted = await conn.fetchval(
@@ -184,7 +180,7 @@ class Store:
             row = await conn.fetchrow(
                 f"SELECT version, forgotten_version, facts FROM items WHERE {_ITEM} FOR UPDATE", *key
             )
-            action = decide_event(ItemState(row["version"], row["forgotten_version"]), event.version, self.policy)
+            action = decide_event(ItemState(row["version"], row["forgotten_version"]), event.version, self._policy)
             if action is Action.IGNORE:
                 return IngestResult(pending=False, dirty_topics=frozenset())
             await _ensure_source(conn, user_id, source_id)
@@ -211,7 +207,7 @@ class Store:
         stays as a tombstone with content and facts cleared. Idempotent.
         """
         user_id, source_id, item_id = key
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self._pool.acquire() as conn, conn.transaction():
             await _lock_user(conn, user_id)
             if await conn.fetchval(_INSERT_TOMBSTONE, *key):
                 return frozenset()
@@ -229,7 +225,7 @@ class Store:
         the moment this commits. Every topic with a backer in the source may change its visible
         fact set, so it is marked dirty.
         """
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self._pool.acquire() as conn, conn.transaction():
             await _lock_user(conn, user_id)
             await conn.execute(
                 "INSERT INTO sources (user_id, source_id, connected) VALUES ($1, $2, $3)"
@@ -251,7 +247,7 @@ class Store:
         """Apply an extraction of `version` only if the item is still pending at that version;
         otherwise discard it as stale."""
         user_id, source_id, item_id = key
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self._pool.acquire() as conn, conn.transaction():
             await _lock_user(conn, user_id)
             row = await conn.fetchrow(
                 f"SELECT version, facts, {_PENDING} AS pending FROM items WHERE {_ITEM} FOR UPDATE", *key
@@ -263,7 +259,7 @@ class Store:
             dirty = await self._apply_facts(conn, user_id, source_id, item_id, _load_facts(row["facts"]), facts)
             await conn.execute(
                 f"UPDATE items SET derived_version = $4, facts = $5::jsonb WHERE {_ITEM}",
-                *key, version, _dump_facts(facts),
+                *key, version, json.dumps([f.to_dict() for f in facts]),
             )
             return ExtractionCommit(applied=True, still_pending=False, dirty_topics=frozenset(dirty))
 
@@ -279,7 +275,7 @@ class Store:
         dirty row is cleared only if no mark came after the one with `gen`, so a newer change
         still gets its own consolidation.
         """
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self._pool.acquire() as conn, conn.transaction():
             await _lock_user(conn, user_id)
             current = await _load_topic(conn, user_id, topic)
             member_keys = sorted(keys)
@@ -365,30 +361,30 @@ class Store:
 
     async def load_for_extraction(self, key: ItemKey) -> tuple[int, str] | None:
         """(version, content) of the item if it is pending, else None."""
-        row = await self.pool.fetchrow(f"SELECT version, content FROM items WHERE {_ITEM} AND {_PENDING}", *key)
+        row = await self._pool.fetchrow(f"SELECT version, content FROM items WHERE {_ITEM} AND {_PENDING}", *key)
         return (row["version"], row["content"]) if row else None
 
     async def pending_items(self) -> list[ItemKey]:
         """Every pending item in arrival order. No source filter: an item edited while its source
         is disconnected must still be extracted before reconnect."""
-        rows = await self.pool.fetch(f"SELECT user_id, source_id, item_id FROM items WHERE {_PENDING} ORDER BY seq")
+        rows = await self._pool.fetch(f"SELECT user_id, source_id, item_id FROM items WHERE {_PENDING} ORDER BY seq")
         return [tuple(r) for r in rows]
 
     async def dirty_topics(self) -> list[tuple[str, str]]:
-        rows = await self.pool.fetch("SELECT user_id, topic FROM dirty_topics ORDER BY first_marked, user_id, topic")
+        rows = await self._pool.fetch("SELECT user_id, topic FROM dirty_topics ORDER BY first_marked, user_id, topic")
         return [tuple(r) for r in rows]
 
     async def load_topic(self, user_id: str, topic: str) -> TopicState:
-        return await _load_topic(self.pool, user_id, topic)
+        return await _load_topic(self._pool, user_id, topic)
 
     async def visible_memories(self, user_id: str) -> list[Memory]:
         """Every visible memory of the user, atomics and summaries, ordered by id."""
-        return [_memory(r) for r in await self.pool.fetch(_VISIBLE_MEMORIES, user_id)]
+        return [_memory(r) for r in await self._pool.fetch(_VISIBLE_MEMORIES, user_id)]
 
     async def get_memory(self, user_id: str, memory_id: str) -> Memory | None:
         """One memory under the same visibility rule as visible_memories; None if not visible."""
         sql = _ONE_MEMORY.get(memory_id[:6])
         if sql is None:
             return None
-        row = await self.pool.fetchrow(sql, user_id, memory_id)
+        row = await self._pool.fetchrow(sql, user_id, memory_id)
         return _memory(row) if row else None

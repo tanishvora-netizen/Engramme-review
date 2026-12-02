@@ -76,11 +76,11 @@ class SidecarClient:
                         raise RetryableError(f"{path}: response is not a JSON object: {body!r:.200}")
                     return body
                 detail = f"{path} -> {resp.status}: {await resp.text()}"
+                if resp.status == 429 or resp.status >= 500:
+                    raise RetryableError(detail)
+                raise InvalidRequestError(detail)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise RetryableError(f"{path}: {exc!r}") from exc
-        if resp.status == 429 or resp.status >= 500:
-            raise RetryableError(detail)
-        raise InvalidRequestError(detail)
 
 
 def _is_fact(m: object) -> bool:

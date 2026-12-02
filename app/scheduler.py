@@ -29,7 +29,7 @@ class ConsolidateJob:
 Job = ExtractJob | ConsolidateJob
 
 
-@dataclass
+@dataclass(frozen=True)
 class _Marks:
     first: float
     last: float
