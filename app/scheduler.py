@@ -7,9 +7,18 @@ Work waits in three lanes. A lane is a line of FIFO queues that take turns:
 - bulk: the same queues while they hold more, i.e. a backfill or a replay
 - consolidate: one queue per user of topics whose debounce has run out
 
-Each next_job call serves the next lane in CYCLE and skips lanes with nothing ready. A live
-item waits only a few calls behind a backfill, and while live work keeps arriving, backfills
-still get two calls in six and summaries one.
+Each next_job call takes the next slot in CYCLE (live, live, live, bulk, bulk, consolidate),
+exactly one slot per call. If the slot's lane has nothing ready it falls back to another lane,
+in the order FALLBACK gives: an empty extraction slot goes to the other extraction lane before
+consolidation, and an empty consolidate slot goes to live, then bulk. So:
+
+- while any item waits, summaries get at most one call in six (a summary built while its
+  user's items still wait is mostly rebuilt soon after), and every call when none waits;
+- live gets at least three calls in six whenever it has work, so a live item waits only a few
+  calls behind a backfill;
+- a backfill gets at least two calls in six while live work keeps arriving.
+
+next_job returns None only if nothing is ready in any lane.
 """
 
 from __future__ import annotations
@@ -51,6 +60,11 @@ class Scheduler:
     QUIET_S = 0.5  # a topic is ready once it has gone this long without a mark,
     MAX_WAIT_S = 5.0  # or this long after its first mark, however often it is marked
     CYCLE = ("live", "live", "live", "bulk", "bulk", "consolidate")
+    FALLBACK = {  # the lanes a slot tries, in order
+        "live": ("live", "bulk", "consolidate"),
+        "bulk": ("bulk", "live", "consolidate"),
+        "consolidate": ("consolidate", "live", "bulk"),
+    }
 
     def __init__(self) -> None:
         # Each lane maps a queue's id to the queue. The lane's order is the order queues take
@@ -89,9 +103,9 @@ class Scheduler:
 
     def next_job(self, now: float) -> Job | None:
         self._wake_topics(now)
-        for _ in range(len(self.CYCLE)):
-            lane = self.CYCLE[self._turn]
-            self._turn = (self._turn + 1) % len(self.CYCLE)
+        slot = self.CYCLE[self._turn]
+        self._turn = (self._turn + 1) % len(self.CYCLE)
+        for lane in self.FALLBACK[slot]:
             job = self._take_topic(now) if lane == "consolidate" else self._take_item(lane)
             if job is not None:
                 return job
