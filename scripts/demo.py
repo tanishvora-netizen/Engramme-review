@@ -47,10 +47,15 @@ POLL_S = 0.1
 REPORT_EVERY_S = 3.0
 SETTLE_TIMEOUT_S = 30.0
 WRITE_DEADLINE_S = 120.0  # long enough to retry a write across an app restart
+REQUEST_TIMEOUT_S = 30.0
+COMPOSE_TIMEOUT_S = 120.0
 BACKFILL_ITEMS = 20_000
 CRASH_ITEMS = 3_000
 CRASH_KILL_AFTER = 1_000  # acknowledgements before the kill
-HOLD_S = 2.0
+# A wrongly accepted event would wait in a one-item live queue, which the scheduler serves within
+# a few calls even while a backfill drains, so its extraction would land in well under a second.
+# 5 s also covers several retries of a failed call (backoff doubles from 50 ms).
+HOLD_S = 5.0
 
 SHARED_FACT = "Ana is leading the Atlas project."
 LIVE_FACT = "Omar is flying to Lima on March 3."
@@ -473,7 +478,7 @@ async def live_during_backfill(service: Service) -> None:
     show([h for h in hits if is_live_hit(h)])
     outcome(
         f"recallable {elapsed:.2f} s after its 2xx, with {waiting:,} of {BACKFILL_ITEMS:,} backfill items "
-        "still waiting for extraction"
+        "still waiting for extraction (by lineage)"
     )
     note(dim("The backfill keeps draining in the background."))
 
@@ -501,6 +506,8 @@ async def forget(service: Service) -> None:
     still = await service.memory(user.id, shared["id"])
     if still is None:
         raise DemoFailed(f"{short(shared['id'])} disappeared although gcal/evt-1 still states it")
+    if lineage_items(still) != ["gcal/evt-1"]:
+        raise DemoFailed(f"{short(shared['id'])} should list only gcal/evt-1 now, but lists {lineage_text(still)}")
     note(f"GET    memory {short(shared['id'])} -> 200")
     show([still])
 
@@ -592,6 +599,8 @@ async def crash(service: Service) -> None:
     sender = asyncio.create_task(user.send_all(backfill_events(user, "gdrive", CRASH_ITEMS), 16, acks))
 
     async def too_few_acks() -> str | None:
+        if sender.done():
+            sender.result()  # raises if a write failed
         return None if len(acks) >= CRASH_KILL_AFTER else f"{len(acks):,} acknowledged"
 
     await wait_until(f"{CRASH_KILL_AFTER:,} acknowledgements", too_few_acks)
@@ -605,15 +614,21 @@ async def crash(service: Service) -> None:
     before_kill = {event.item_id for at, event in acks if at < killed_at}
     note(f"GET    health -> {await service.health()}")
     note(f"{len(before_kill):,} events were acknowledged before the kill")
+    # No write can be acknowledged while the app is down, so a sender that is done now finished first.
+    sending = not sender.done()
+    if not sending:
+        sender.result()  # raises if a write failed
+        note(f"the sender had finished all {CRASH_ITEMS:,} writes before the kill, so the kill hit extraction only")
 
-    caption("Restart the app; the sender keeps retrying the writes it has not had a 2xx for")
+    caption("Restart the app" + ("; the sender keeps retrying the writes it has not had a 2xx for" if sending else ""))
     restarted_at = time.time()
     await compose("up", "-d", "app")
     await wait_until("GET /v1/health to return 200", healthy(service))
     recovered = await recovery_log_line(restarted_at)
     if recovered:
         note(f"app log, counting every user's work: {recovered}")
-    await wait_for_sender(sender, acks, CRASH_ITEMS, "the rest of the backfill to be acknowledged")
+    if sending:
+        await wait_for_sender(sender, acks, CRASH_ITEMS, "the rest of the backfill to be acknowledged")
     note(
         f"{len(acks):,} acknowledged: {len(before_kill):,} before the kill, {len(acks) - len(before_kill):,} after; "
         f"{service.retried_writes:,} write attempts were retried"
@@ -649,17 +664,29 @@ def healthy(service: Service) -> Check:
 
 
 async def compose(*args: str) -> None:
-    """Run `docker compose <args>` in the repo root, echoing the command."""
-    note(f"$ docker compose {' '.join(args)}")
+    """Run `docker compose <args>` in the repo root. Prints the command while it waits for it,
+    then how long it took. Fails the step if it does not exit within COMPOSE_TIMEOUT_S."""
+    command = f"docker compose {' '.join(args)}"
+    print(f"  $ {command} ...", end="", flush=True)
+    start = time.monotonic()
     try:
         process = await asyncio.create_subprocess_exec(
             "docker", "compose", *args, cwd=REPO, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
         )
     except FileNotFoundError:
+        print(" " + red("failed"))
         raise DemoFailed("docker was not found; the crash step needs the compose stack on this machine") from None
-    _, stderr = await process.communicate()
+    try:
+        _, stderr = await asyncio.wait_for(process.communicate(), COMPOSE_TIMEOUT_S)
+    except TimeoutError:
+        process.kill()
+        await process.wait()
+        print(" " + red("timed out"))
+        raise DemoFailed(f"{command} did not exit within {COMPOSE_TIMEOUT_S:.0f} s") from None
     if process.returncode != 0:
-        raise DemoFailed(f"docker compose {' '.join(args)} failed: {stderr.decode().strip()[-300:]}")
+        print(" " + red("failed"))
+        raise DemoFailed(f"{command} failed: {stderr.decode().strip()[-300:]}")
+    print(f" done ({time.monotonic() - start:.1f} s)")
 
 
 async def recovery_log_line(since: float) -> str | None:
@@ -668,7 +695,12 @@ async def recovery_log_line(since: float) -> str | None:
         "docker", "compose", "logs", "--no-log-prefix", "--since", str(int(since)), "app",
         cwd=REPO, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
     )
-    stdout, _ = await process.communicate()
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), COMPOSE_TIMEOUT_S)
+    except TimeoutError:
+        process.kill()
+        await process.wait()
+        return None  # the log line is shown only as context, so skip it
     lines = [line for line in stdout.decode().splitlines() if ": recovered " in line]
     return lines[-1].split(": ", 1)[1] if lines else None
 
@@ -684,7 +716,7 @@ STEPS: dict[str, Callable[[Service], Awaitable[None]]] = {
 
 
 async def run(url: str, steps: list[Callable[[Service], Awaitable[None]]]) -> None:
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_S)) as session:
         service = Service(session, url)
         status = await service.health()
         if status != "200":
@@ -706,6 +738,9 @@ def main() -> int:
         return 1
     except aiohttp.ClientError as exc:
         print("\n" + red(f"FAILED: lost contact with the service at {args.url}: {exc}"))
+        return 1
+    except TimeoutError:
+        print("\n" + red(f"FAILED: the service at {args.url} did not answer within {REQUEST_TIMEOUT_S:.0f} s"))
         return 1
     except KeyboardInterrupt:
         return 130
