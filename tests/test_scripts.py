@@ -1,10 +1,12 @@
+import subprocess
 import threading
 
 import pytest
 from harness_lib.scenarios import Context, Run
 
 from app.model import PERMANENT
-from scripts.crash_stress import crash_stress
+from scripts import crash_stress as crash_stress_module
+from scripts.crash_stress import ComposeControl, crash_stress
 from scripts.loadtest import verdict
 
 
@@ -82,3 +84,21 @@ def test_crash_stress_stops_when_a_restart_fails():
     finally:
         service.released.set()
     assert run.problems == ["the kill thread failed after 1 of 6 kills: RuntimeError('docker compose up failed')"]
+
+
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_crash_stress_restart_raises_when_compose_up_fails(monkeypatch, returncode):
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append((args, kwargs["cwd"]))
+        return subprocess.CompletedProcess(args, returncode, stdout="", stderr="no such service: app")
+
+    monkeypatch.setattr(crash_stress_module.subprocess, "run", run)
+    procs = ComposeControl("/compose-dir")
+    if returncode:
+        with pytest.raises(RuntimeError, match="exited with 1: no such service: app"):
+            procs.start()
+    else:
+        procs.start()
+    assert calls == [(["docker", "compose", "up", "-d"], "/compose-dir")]

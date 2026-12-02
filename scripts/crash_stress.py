@@ -15,6 +15,7 @@ runs `docker compose` in the current directory. The seed defaults to 7.
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -30,6 +31,18 @@ from harness_lib.workload import SOURCES
 
 KILLS = 6
 ITEMS_PER_USER = 400
+
+
+class ComposeControl(ProcessControl):
+    """The harness's ProcessControl runs `docker compose up -d` with check=False, so a failed
+    restart would surface only when the writes time out. This start() raises at once instead."""
+
+    def start(self) -> None:
+        result = subprocess.run(
+            ["docker", "compose", "up", "-d"], cwd=self.compose_dir, check=False, capture_output=True, text=True
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"`docker compose up -d` exited with {result.returncode}: {result.stderr.strip()}")
 
 
 def crash_stress(run: Run) -> None:
@@ -103,7 +116,7 @@ def crash_stress(run: Run) -> None:
 
 def main() -> int:
     seed = int(sys.argv[1]) if len(sys.argv) > 1 else 7
-    procs = ProcessControl(".")
+    procs = ComposeControl(".")
     reason = procs.unavailable_reason()
     if reason:
         print(f"error: cannot kill and restart the app: {reason}", file=sys.stderr)
