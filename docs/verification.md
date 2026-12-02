@@ -3,7 +3,9 @@
 Date: 2026-12-02. Docker Engine 29.9.3, Docker Compose v5.7.1, all on one Linux machine. Runs 1
 to 7 and the heavier crash test used app code at commit `cbd6c6f`. The performance work below
 changed the sidecar client to open one fresh connection per call (see
-[H1](#h1-why-a-sidecar-call-took-166-ms)); run 8 is the harness after that change.
+[H1](#h1-why-a-sidecar-call-took-166-ms)), then the scheduler's lane cycle (see
+[the scheduler change](#the-scheduler-change-before-and-after)); runs 8 and 9 are the harness
+after each change.
 
 Every run below used the stack as `docker compose up` starts it from the repo root, with no
 other setup (detached with `-d` for runs 1 to 6; attached, as a grader runs it, for run 7),
@@ -12,9 +14,9 @@ resolve). The `crash` scenario SIGKILLs every container without
 `takehome.persistent=true` (only `app`), waits 0.3 s, runs `docker compose up -d`, four times,
 then waits for health and checks convergence.
 
-**Result: every run passed.** 6 full runs of all 8 scenarios (48/48, run 8 after the H1
-change), 3 extra `crash` runs, 1 `basic` from an empty database, and 4 runs of a heavier crash
-test. No harness failures, so no fixes for them.
+**Result: every run passed.** 7 full runs of all 8 scenarios (56/56; runs 8 and 9 after the
+performance changes), 3 extra `crash` runs, 1 `basic` from an empty database, and 4 runs of a
+heavier crash test. No harness failures, so no fixes for them.
 
 One note on this machine only: its network intercepts TLS, so pip inside `docker build` could
 not verify PyPI. So the local `python:3.12-slim` tag was pointed at the official image plus this
@@ -136,6 +138,21 @@ kills (it printed `app-1 exited with code 137` each time) while the harness's ow
 `backfill` converged 10.9 s after its 3,000 items, against 16.1 to 17.4 s in runs 1 to 4 and 7:
 extraction is faster (see H1).
 
+### 9. After the scheduler change: `starter-kit/harness run --scenario all` (random seed 1195): 8/8 passed
+
+App code at `a8426fd`.
+
+| Scenario | Result | Duration | Events | Converged | Other | Sidecar ext / cons / 429 / 503 / 400 |
+| --- | --- | --- | --- | --- | --- | --- |
+| basic | PASS | 1.1s | 45 | after ingest 1.0s | | 45 / 9 / 0 / 0 / 0 |
+| dupes | PASS | 4.1s | 963 | after duplicate deliveries 3.1s | | 320 / 35 / 0 / 7 / 0 |
+| reorder | PASS | 2.8s | 834 | after out-of-order versions 2.1s | | 184 / 25 / 0 / 5 / 0 |
+| cross-source | PASS | 3.3s | 240 | after cross-source ingest 3.1s | 72 facts in several sources | 240 / 18 / 0 / 3 / 0 |
+| edit | PASS | 4.5s | 299 | first versions 2.1s; edits 2.1s | | 275 / 30 / 0 / 8 / 0 |
+| backfill | PASS | 22.0s | 3020 | after backfill 10.8s | **live events recallable, p95 0.55s** | 3020 / 9 / 0 / 51 / 0 |
+| delete | PASS | 6.8s | 261 | ingest 3.1s; deletes and disconnects 0.0s; reconnect and backfill 1.0s | 2354 read probes | 240 / 20 / 0 / 7 / 0 |
+| crash | PASS | 12.0s | 544 | after crashes 0.0s | 4 kills | 213 / 18 / 0 / 5 / 0 |
+
 ## A heavier crash test
 
 The public `crash` scenario sends about 500 events, and the service finishes them before the
@@ -170,7 +187,7 @@ itself. Each restart also requeued 20 to 24 dirty topics.)
   `docker compose up`). The kit's sidecar does not handle SIGTERM as PID 1, so Docker kills
   it after its 10 s grace period (exit 137); that only slows `docker compose down`.
 - The sidecar never returned 429 in any run: the service keeps at most 20 calls in flight. This
-  held after the H1 change too, in run 8 and in every load-test run below.
+  held after the H1 and scheduler changes too, in runs 8 and 9 and in every load-test run below.
 
 ## Performance floor
 
@@ -180,20 +197,24 @@ The take-home's floor: with 200,000 items across 500 users on a laptop, ingest s
 within 10 s plus 1 s per 100 events (the harness's deadline, counted from the last
 acknowledgement).
 
-**Result: every target met, in one full run of 200,000 items across 500 users.**
+**Result: every target met, in one full run of 200,000 items across 500 users** (app code at
+`a8426fd`, seed 2026). The run before the scheduler change also met every target; it is the
+"before" in [the scheduler change](#the-scheduler-change-before-and-after).
 
 | Target | Floor | Measured | What limits it |
 | --- | --- | --- | --- |
-| Ingest, acknowledged events/s | 200 | **1,695/s** for the main 180,000 (10 s windows 1,610 to 1,769); 1,462/s for the 20,000 backfill | The app's single Python process: 89% to 100% of one core while ingesting |
-| Recall p95 (p99), whole run, 35,802 samples | 150 ms | **27.4 ms** (57.0 ms) | Each recall loads all of the user's ~380 memories (12.6 ms of SQL); the rest is queueing in the shared event loop |
-| Recall p95 (p99) while the 180,000 were sent | 150 ms | 20.6 ms (34.3 ms) | as above, but users were still small: extraction lags ingest |
-| Live event recallable during the 20,000-item backfill, p95 of 20 | 5 s | **0.74 s** (p50 0.36 s, max 0.94 s) | A free slot and one sidecar call (50 to 200 ms); the 0.25 s polling step quantizes it |
-| Converged after the main 180,000 events | 1,810 s | **1,536 s** (extraction drained at 1,515 s) | Sidecar slots: 148 completed calls/s, of which consolidation took about 30% at first and 13% to 19% later (24% overall) |
-| Converged after the backfill (20,020 events) | 210 s | **134 s** (drained at 133 s) | Sidecar slots, nearly all spent on extraction (137 items/s) |
+| Ingest, acknowledged events/s | 200 | **1,725/s** for the main 180,000 (10 s windows 1,680 to 1,791); 1,472/s for the 20,000 backfill | The app's single Python process: 87% to 102% of one core while ingesting |
+| Recall p95 (p99), whole run, 34,361 samples | 150 ms | **44.8 ms** (60.3 ms) | Each recall loads all of the user's ~380 memories; the rest is queueing in the shared event loop and Postgres, both also serving the convergence polling |
+| Recall p95 (p99), worst window: backfill sends | 150 ms | 74.8 ms (185.8 ms) | Unexplained (see below) |
+| Recall p95 (p99) while the 180,000 were sent | 150 ms | 20.4 ms (39.9 ms) | As for the whole run, but users were still small: extraction lags ingest |
+| Live event recallable during the 20,000-item backfill, p95 of 20 | 5 s | **0.73 s** (p50 0.36 s, max 0.94 s) | One sidecar call; for the backfill's own user, most likely its commit waiting on that user's lock; the 0.25 s polling step quantizes both |
+| Converged after the main 180,000 events | 1,810 s | **1,461 s** (extraction drained at 1,428 s) | Sidecar slots: 139 completed calls/s, of which consolidation took 15.9% |
+| Converged after the backfill (20,020 events) | 210 s | **139 s** (drained at 139 s) | Sidecar slots, nearly all spent on extraction (141/s) |
 
 Machine: 4 vCPUs (Intel Xeon @ 2.10 GHz), 15 GiB RAM, no swap, Linux 6.18, Docker Engine 29.9.3,
 Compose v5.7.1. The load generator ran on the same machine, outside Docker, so the numbers
-include its CPU use. Load average 1.1 at the start (the harness had just run).
+include its CPU use. Load average 1.25 at the start (the harness had just run). The database
+already held 435,574 item rows (834 MB) from earlier runs.
 
 ### How to reproduce
 
@@ -202,7 +223,7 @@ docker compose up -d --build
 .venv/bin/python scripts/loadtest.py --users 500 --items 200000 --concurrency 32 --seed 2026 --out results.json
 ```
 
-It prints each number above and ends with a PASS or FAIL line per target. It takes about 31
+It prints each number above and ends with a PASS or FAIL line per target. It takes about 30
 minutes, almost all of it waiting for extraction. `--duration-s N` stops the main ingest after
 N seconds, for shorter runs.
 
@@ -215,14 +236,13 @@ with the harness's reference model and `compare_user`. User IDs are new on every
    sent by 32 concurrent writers. A writer retries a 429, a 5xx or a connection error, as the
    harness's client does. Each user has 10 topics of 40 facts, so a user ends with about 380
    memories, about one per item. (The harness's scenarios draw from at most 48 facts a user.)
-2. **Drain.** Wait until the sidecar has completed one extraction per acknowledged item (every
-   item is a new version 1, so each is extracted exactly once). Then list every user's memories
-   and compare them with the reference model until all 500 match. In this run that check
-   started only once extraction had drained, and re-checked only the users that still
-   differed, 8 at a time. The harness polls from the last acknowledgement and re-checks every
-   user on every pass, one at a time, so it keeps the service busier during the whole drain
-   (our 500-user check alone took Postgres to 1.9 cores). The 15% convergence margin below may
-   therefore be optimistic. The script now polls the way the harness does.
+2. **Drain.** From the last acknowledgement, poll convergence the way the harness's
+   `wait_for_convergence` does: list every user's memories (pages of 500, one call at a time),
+   compare each with the reference model, pause up to 1 s, repeat until one pass finds no
+   difference. Alongside, time when the sidecar has completed one extraction per acknowledged
+   item (every item is a new version 1, so each is extracted exactly once). The one difference
+   from the harness: the expected state is computed once per user, not on every pass, which
+   saves the load generator's CPU and does not change what the service sees.
 3. **Backfill.** 20,000 upserts for one user's `gdrive`. One second in, 20 live events go out
    0.5 s apart to `gmail`, alternating the backfill's user and another user. Each is polled with
    recall every 0.25 s until its fact comes back. This is the harness's `backfill` scenario
@@ -246,31 +266,33 @@ queue is FIFO).
 - **The end state is right.** All 500 users matched the reference model after the main drain,
   and the backfill phase's two users after the backfill. Exact-fact recall found the fact in the
   top 5 for 200 of 200 users.
-- **Every read was real.** 35,802 recall samples at 20.0/s, no errors, none skipped. Each reply
+- **Every read was real.** 34,361 recall samples at 20.0/s, no errors, none skipped. Each reply
   was parsed.
-- **The load generator was not the limit.** The sender used 36% of one core while the app
-  used 89% to 100% of one. The recall sampler used 28 CPU-seconds over the run.
+- **The load generator was not the limit.** The sender used 36% of one core while the app used
+  87% to 102% of one. The recall sampler used 28 CPU-seconds over the run.
 - **The run started clean.** The script waits until the sidecar sees no calls for 2 s, then
-  resets the sidecar's counters.
-- **One full run.** It is not repeated (31 minutes). The calibration runs below show the
-  spread: two runs of 40,000 items with different seeds converged at 364.7 s and 364.5 s.
+  resets the sidecar's counters. Before the run, Postgres had no pending item and no dirty
+  topic.
+- **One full run per code version.** Each takes 30 minutes. The two runs with seed 2026 (before
+  and after the scheduler change) ingested at 1,695/s and 1,725/s; two calibration runs of
+  40,000 items with different seeds converged at 364.7 s and 364.5 s.
 
-### Ingest: 1,695 events/s, bound by the app's one process
+### Ingest: 1,725 events/s, bound by the app's one process
 
 An acknowledged event is one Postgres transaction (insert the item, record the source,
 commit). The app runs it in one Python process. During the main ingest the app container used
-89% to 100% of one core (docker stats, every 5 s). A separate profiled run (py-spy, 40,000
-items, not one of the reported runs) found the event loop 96% busy, split into: the event loop
-and socket reads, asyncpg's protocol included, about 40%; aiohttp parsing, routing and answering
-requests 24%; the background extraction and consolidation jobs 17%; `post_event` 10% (half of it
-in `Store.ingest`); and asyncpg resetting each connection on its release to the pool 7%. No
-single piece dominates. Postgres used about one core during ingest. The floor needs 200/s; this
-is 8.5 times that.
+87% to 102% of one core (median 96%, docker stats every 5 s). A separate profiled run (py-spy,
+40,000 items, not one of the reported runs) found the event loop 96% busy, split into: the
+event loop and socket reads, asyncpg's protocol included, about 40%; aiohttp parsing, routing
+and answering requests 24%; the background extraction and consolidation jobs 17%; `post_event`
+10% (half of it in `Store.ingest`); and asyncpg resetting each connection on its release to the
+pool 7%. No single piece dominates. Postgres used about one core during ingest. The floor needs
+200/s; this is 8.6 times that.
 
 Ingest gets slower when extraction gets faster: both share the one event loop. Before the H1
 change the same 30,000-item calibration acknowledged 2,200/s; after it, 1,762/s.
 
-### Recall: 27.4 ms p95, bound by loading every memory of the user
+### Recall: 44.8 ms p95, bound by loading every memory of the user
 
 A recall loads every visible memory of the user in one SQL statement (12.6 ms in Postgres for a
 user with 365 memories), scores them in Python (4 to 9 ms) and returns the top 10. Users here
@@ -278,84 +300,133 @@ hold 373 to 384 memories.
 
 | Window | Samples | p50 | p95 | p99 | max |
 | --- | --- | --- | --- | --- | --- |
-| Main ingest (106 s) | 2,125 | 13.1 ms | 20.6 ms | 34.3 ms | 179.0 ms |
-| Main ingest, last quarter | 531 | 13.5 ms | 21.3 ms | 27.3 ms | 51.8 ms |
-| Main drain, convergence checks included (1,537 s) | 30,726 | 14.5 ms | 24.5 ms | 55.8 ms | 257.1 ms |
-| Backfill sends and probes (14 s) | 273 | 44.5 ms | 68.0 ms | 90.6 ms | 113.7 ms |
-| Backfill drain (134 s) | 2,678 | 22.0 ms | 33.4 ms | 52.6 ms | 593.9 ms |
-| Whole run | 35,802 | 15.0 ms | 27.4 ms | 57.0 ms | 593.9 ms |
+| Main ingest (104 s) | 2,087 | 12.7 ms | 20.4 ms | 39.9 ms | 150.7 ms |
+| Main ingest, last quarter | 521 | 13.1 ms | 21.4 ms | 38.3 ms | 78.3 ms |
+| Main drain, with convergence polling (1,461 s) | 29,215 | 18.5 ms | 43.7 ms | 57.5 ms | 130.1 ms |
+| Backfill sends and probes (14 s) | 271 | 43.3 ms | 74.8 ms | 185.8 ms | 268.4 ms |
+| Backfill drain (139 s) | 2,788 | 22.8 ms | 52.9 ms | 109.6 ms | 421.0 ms |
+| Whole run | 34,361 | 18.9 ms | 44.8 ms | 60.3 ms | 421.0 ms |
 
-Recall shares the app's one event loop with ingest and the 20 extraction jobs, so its tail is
-queueing behind them. During the main ingest users were still small: extraction lags ingest,
-and only about 10,600 of the 180,000 items had been extracted when the ingest ended. So that
-window measures recall on users with few memories. The backfill window is the only one with
-both full-size users and writes in flight (1,460/s). Its p95 of 68 ms, against 24.5 ms in the
-main drain, is unexplained: no measurement here isolates the cause. It is not the backfill
-user's own recall: during those 14 s almost none of its 20,000 items had been extracted, and
-its backer rows are written only at extraction, so its recall was still ordinary-sized. The
-594 ms maximum, in the backfill drain, is most likely a sample that drew the backfill user
-late in its drain, when its recall approached the 0.65 s measured below.
+Recall shares the app's one event loop and Postgres with everything else, so its tail is
+queueing. Three windows differ in what else runs:
+
+- **Main ingest: users were still small.** Extraction lags ingest: only about 10,600 of the
+  180,000 items had been extracted when the ingest ended. So this window measures recall on
+  users with few memories, under full write load.
+- **Main drain: full-size users, plus the convergence polling.** The harness-style check lists
+  500 users one after another for the whole drain. Replayed alone against an otherwise idle
+  service with full-size users, that polling made 41.6 list calls/s and used 37% of the app's
+  core and 69% of a core in Postgres. During this drain the app used 73% of a core (median)
+  and Postgres 81%, against 44% and 47% in the earlier run whose check was lighter, and recall
+  p95 was 43.7 ms against 24.5 ms. A harness polling the same way would see the same.
+- **Backfill sends: unexplained.** This is the only window with both full-size users and
+  writes in flight (1,470/s). Its p95 of 75 ms (68 ms in the earlier run) is not explained by
+  any measurement here. It is not the backfill user's own recall: almost none of its 20,000
+  items had been extracted yet, and its backer rows are written only at extraction. One
+  candidate, not measured: in this window the backfill's extraction jobs queue on one user's
+  lock (see live events below) while each holds a pooled database connection.
+
+The 421 ms maximum, in the backfill drain, is most likely a sample that drew the backfill user
+late in its drain, when its recall approached the 0.64 s measured below.
 
 **The backfill user's reads are slow.** That user ends with 20,370 items, 421 memories and
-summaries whose lineage lists up to 2,706 items. Its recall took 624 ms (p50 of 20) and listing
-its memories 799 ms. `EXPLAIN ANALYZE` puts 654 ms in Postgres: 530 ms of it is the summaries'
-lineage, where each of the 11 summaries rescans all 56,878 of the user's backer rows (about
-47 ms each, spilled to temporary files at the default 4 MB `work_mem`). The floor's users have
-about 400 items, and the harness's `backfill` user 3,000, so the floor does not reach this. A
-user with tens of thousands of items would wait more than the 150 ms budget for every read.
+summaries whose lineage lists up to 2,706 items. Its recall took 642 ms (p50 of 20) and listing
+its memories 740 ms. `EXPLAIN ANALYZE` (on the earlier run's identical user) puts 654 ms in
+Postgres: 530 ms of it is the summaries' lineage, where each of the 11 summaries rescans all
+56,878 of the user's backer rows (about 47 ms each, spilled to temporary files at the default
+4 MB `work_mem`). The floor's users have about 400 items, and the harness's `backfill` user
+3,000, so the floor does not reach this. A user with tens of thousands of items would wait more
+than the 150 ms budget for every read.
 
 **List pagination** costs a full load per page: the service loads every visible memory and then
 slices the page. For a user with about 380 memories, `limit=500` (one page) took 22 ms (p50 of
-20 users); `limit=50` took 8 pages of 18 ms, 152 ms in all. That is fine at this size and grows
-with pages times memories.
+20 users); `limit=50` took 8 pages of 18.5 ms, 148 ms in all. That is fine at this size and
+grows with pages times memories.
 
-### Live events: 0.74 s p95 during a 20,000-item backfill
+### Live events: 0.73 s p95 during a 20,000-item backfill
 
 A live event's queue holds one item, so the scheduler serves it within the next few calls: the
 cycle gives three turns in six to such queues, ahead of the backfill's queue. Then one sidecar
 call (50 to 200 ms) and the commit. The poller recalls right after the acknowledgement and then
-every 0.25 s, and a recall took about 45 ms in this window (p50 of the sampled recalls). So the
-latencies are quantized by poll: 11 probes were found on the second poll (0.32 to 0.40 s), 8 on
-the third (0.65 to 0.74 s) and 1 on the fourth (0.94 s). Each probe's extraction had committed
-within roughly 0.3, 0.6 or 0.9 s of its acknowledgement. One sidecar call takes 50 to 200 ms;
-we did not measure where the rest went (waiting for a slot, a 503 and its retry, or the event
-loop, busy with 1,460 writes/s). The split is not by user: the probes alternate users 10 and
-10. When the backfill's sends finished, 13.7 s in and after the last probe was found, about
-19,400 of the acknowledged items were still waiting to be extracted. The script now also
-records the latencies per user and the backlog at the moment the last probe is found.
+every 0.25 s, so a latency lands on a poll: about 0.33 s (second poll), 0.65 s (third) or
+0.94 s (fourth).
 
-### Convergence: 1,536 s of a 1,810 s deadline, bound by sidecar slots and consolidation
+| User | Second poll | Third poll | Fourth poll |
+| --- | --- | --- | --- |
+| The other user (10 probes) | 9 (0.32 to 0.36 s) | 1 (0.66 s) | 0 |
+| The backfill's own user (10 probes) | 1 (0.36 s) | 8 (0.63 to 0.73 s) | 1 (0.94 s) |
+
+So the backfill user's probes were seen about one poll later. Not because of recall: when the
+last probe was found, 11.3 s in, 16,080 acknowledged items were not yet extracted, so that
+user's recall was still ordinary-sized. Most likely its commit waited for the user's lock:
+every extraction commit takes its user's advisory lock, and here 20 slots are committing
+backfill items of that one user. In a separate, unreported run (20 users, a 6,000-item
+backfill, Postgres sampled about 4 times a second) 6 to 14 connections (median 12) were
+waiting on an advisory lock throughout the backfill's 3.9 s of sends, and almost none after
+them, when commits are fast again. There most probes went out after the sends, and the
+backfill user's probes were seen on the second poll 7 times in 10 (the other user's 9). In the
+full run all 20 probes went out while the backfill was still being sent (13.6 s of sends).
+
+The earlier run (before the scheduler change) did not record probes per user. Its latencies
+were 11 on the second poll, 8 on the third and 1 on the fourth, nearly the same shape as here
+(10, 9 and 1).
+
+### Convergence: 1,461 s of a 1,810 s deadline, bound by sidecar slots
 
 Extraction runs only through the sidecar: 20 calls in flight, each 50 to 200 ms (mean 125 ms).
-That caps it at 160 calls/s. The service completed 148 calls/s while it had work (median of
-the 60 s windows; 145 to 150 in the main drain after its first two minutes, picked out by
-hand, while the script's printed range of 95.6 to 149.9 also counted ingest and partial
-windows; the script now prints the drain's own range), plus 2% failed calls (503) that also
-hold a slot for their full latency. By arithmetic, the remaining 6% is time a job holds its
-slot outside the call: reading the item, connecting, and committing the result.
+That caps it at 160 calls/s. During the main drain the service completed 139 calls/s (median of
+its full 60 s windows, 137.8 to 146.7), plus 2% failed calls (503) that also hold a slot for
+their full latency. The rest of the gap is time a job holds its slot outside the call: reading
+the item, connecting, and committing the result. That time grew under the convergence polling,
+which kept the app's event loop and Postgres busier (above): the earlier run, with a lighter
+check, completed 148 calls/s.
 
-Consolidation shares those calls. In this run the scheduler's cycle was live, live, live, bulk,
-bulk, consolidate, skipping empty lanes. At first every source held more than 32 queued items, so
-every queue was in the bulk lane and consolidation got one turn in three: extraction ran at 100
-to 107 items/s for the first 15 minutes. As queues shrank below 32 they moved to the live lane,
-consolidation's share fell toward one in six, and extraction rose to 120 to 129 items/s. Over the
-run, extraction averaged 111 items/s (180,000 items in 1,622 s from the first acknowledgement).
+Consolidation took one call in six while items waited: 34,032 consolidations against 180,000
+extractions, 15.9% of completed calls. Extraction ran at 118 items/s (median of the drain's
+60 s windows, 115.9 to 124.7), 117 items/s on average from the first acknowledgement to the
+drain. 5,000 topics were rebuilt 6.8 times each on average; only the last rebuild of each
+counts, because each extraction marks its topics dirty again and a topic becomes ready once it
+has been quiet for 0.5 s.
 
-Most of that consolidation was wasted. 5,000 topics were rebuilt 57,463 times, about 11 each,
-and only the last rebuild of each one counts. Each extraction marks its topics dirty again, and
-a topic becomes ready once it has been quiet for 0.5 s.
+The margin is 349 s, 19%. If all 200,000 items came in one batch at this ingest speed, extraction
+would finish about 1,590 s after the last acknowledgement and convergence about 30 s later,
+against 2,010 s: again about 19% (an estimate, not measured).
 
-The margin is 274 s, 15%. If all 200,000 items came in one batch at this ingest speed, extraction
-would finish about 1,680 s after the last acknowledgement, against 2,010 s: about the same 15%
-(an estimate, not measured). If consolidation kept exactly one turn in six while items wait,
-extraction would run at about 123 items/s (5/6 of 148) and the main drain would take about
-1,350 s instead of 1,515 s (also an estimate). The scheduler now does this: an empty extraction
-turn goes to the other extraction lane before consolidation, so summaries get at most one call
-in six while any item waits. The numbers in this section were measured before that change.
-
-After the backfill: 20,020 events converged in 134 s against 210 s. Extraction ran at about 137
-items/s there, because consolidation had almost nothing to do: one user's 10 topics, each
+After the backfill: 20,020 events converged in 139 s against 210 s. Extraction ran at 141 items/s
+there, because consolidation had almost nothing to do (25 rebuilds): one user's 10 topics, each
 rebuilt at most every 5 s.
+
+### The scheduler change: before and after
+
+The dispatcher's cycle is live, live, live, bulk, bulk, consolidate. Before the change, a call
+skipped past empty lanes, so with no live queue the cycle became bulk, bulk, consolidate and
+summaries got one call in three. That happened for the first 15 minutes of the main drain,
+while every source held more than 32 queued items. Now each call takes exactly one slot of the
+cycle, and an empty extraction slot goes to the other extraction lane before consolidation. So
+summaries get at most one call in six while any item waits, and every call when none waits;
+live keeps at least three in six whenever it has work.
+
+Main phase, 180,000 items, seed 2026, one run each:
+
+| | Before (`0f7d5dc`) | After (`a8426fd`) |
+| --- | --- | --- |
+| Consolidations (rebuilds) | about 57,450 | 34,032 |
+| Consolidation share of completed calls | 24.2% | 15.9% |
+| Rebuilds per topic (5,000 topics) | 11.5 | 6.8 |
+| Completed sidecar calls/s in the drain | 148 | 139 |
+| Extractions/s, first acknowledgement to drained | 111 | 117 |
+| Extraction drained after the last acknowledgement | 1,515 s | 1,428 s |
+| Converged after the last acknowledgement (deadline 1,810 s) | 1,536 s (15% margin) | 1,461 s (19% margin) |
+
+The convergence check changed between the two runs as well: before, it started once extraction
+had drained and re-checked only the users that still differed, 8 at a time; after, it polls the
+way the harness does. That heavier check most likely cost the 6% of sidecar throughput lost
+(148 to 139 calls/s; nothing else in the service's load changed, and the app's and Postgres's
+CPU rose by about what the polling uses alone), so the scheduler change gained more than the
+75 s this table shows. At 148 calls/s and a 15.9%
+consolidation share, extraction would run at about 124 items/s and drain about 1,350 s after the
+last acknowledgement (an estimate). The earlier run's 15% margin was measured with the lighter
+check, so it was optimistic for a harness that polls this way.
 
 ### H1: why a sidecar call took 166 ms
 
@@ -388,7 +459,7 @@ of the 160 calls/s ceiling.
 chose it over `TCP_QUICKACK` because that option is Linux-only and the kernel clears it, so it
 would have to be set again between reading each reply's headers and its body. The cost is a TCP
 handshake per call (under 1 ms here) and closed sockets in TIME_WAIT. The sidecar closes first,
-so those sit on the sidecar's side: up to about 7,300 during the full run, and at most 127 on
+so those sit on the sidecar's side: up to about 7,300 during the full runs, and at most 195 on
 the app's side. In the micro-benchmark 3 of 4,000 calls got a 429: the client sent its next
 call before the sidecar's thread released its slot. The service never got a 429 in any run
 here, most likely because it commits to Postgres and reads the next item between calls. A 429
@@ -405,8 +476,8 @@ Before the change this run missed its 310 s convergence deadline; after, it conv
 
 ### Calibration runs
 
-All with `--backfill-items 0`, before the full run. Consolidation share is consolidations over
-all completed calls.
+All with `--backfill-items 0`, before the scheduler change and with the earlier, lighter
+convergence check. Consolidation share is consolidations over all completed calls.
 
 | Run | Client | Users × items | Ack rate | Sidecar calls/s | Consolidation share | Drained | Converged | Deadline | Recall p95 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
