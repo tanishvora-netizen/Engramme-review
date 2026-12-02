@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -16,6 +17,9 @@ MIN_FACTS = 3  # a topic gets a summary only with at least this many visible ato
 
 EVENT_KINDS = ("upsert", "delete")
 MAX_VERSION = 2**63 - 1  # the largest Postgres BIGINT
+ID_FIELDS = ("user_id", "source_id", "item_id")
+MAX_ID_LENGTH = 200  # keeps an item's key far below Postgres's btree row limit (about 2,700 bytes)
+_ID = re.compile(rf"[A-Za-z0-9-]{{1,{MAX_ID_LENGTH}}}")
 
 
 @dataclass(frozen=True)
@@ -37,11 +41,11 @@ class Event:
         if not isinstance(body, dict):
             raise ValueError("event body must be a JSON object")
         ids = []
-        for field in ("user_id", "source_id", "item_id"):
+        for field in ID_FIELDS:
             value = body.get(field)
             if not isinstance(value, str) or not value:
                 raise ValueError(f"{field} must be a non-empty string")
-            check_storable(field, value)
+            check_id(field, value)
             ids.append(value)
         version = body.get("version")
         # bool is a subclass of int, so check the exact type. Versions are stored as BIGINT.
@@ -57,6 +61,13 @@ class Event:
                 raise ValueError("content must be a string for an upsert")
             check_storable("content", content)
         return cls(*ids, version=version, kind=kind, content=content)
+
+
+def check_id(field: str, value: str) -> None:
+    """Raise ValueError unless `value` is an ID as API.md defines them (letters, digits and '-',
+    read as ASCII), at most MAX_ID_LENGTH characters long."""
+    if not _ID.fullmatch(value):
+        raise ValueError(f"{field} must be 1 to {MAX_ID_LENGTH} ASCII letters, digits or '-'")
 
 
 def check_storable(field: str, value: str) -> None:

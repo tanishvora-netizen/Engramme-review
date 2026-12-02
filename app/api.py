@@ -16,7 +16,7 @@ from aiohttp import web
 from memkit.core import cosine, embed
 
 from app.engine import Engine
-from app.model import Event, check_storable
+from app.model import ID_FIELDS, Event, check_id, check_storable
 from app.store import Store
 
 log = logging.getLogger(__name__)
@@ -169,11 +169,15 @@ def _bad_request(message: str) -> web.HTTPBadRequest:
 
 
 def _path(request: web.Request, *names: str) -> list[str]:
-    """The named path parameters, already percent-decoded. 400 for any Postgres cannot store."""
+    """The named path parameters, already percent-decoded. 400 for an ID outside the API.md grammar,
+    or a memory ID Postgres cannot store."""
     values = [request.match_info[name] for name in names]
     try:
         for name, value in zip(names, values):
-            check_storable(name, value)
+            if name in ID_FIELDS:
+                check_id(name, value)
+            else:
+                check_storable(name, value)  # a memory ID is ours, and any other string is just not found
     except ValueError as exc:
         raise _bad_request(str(exc)) from None
     return values

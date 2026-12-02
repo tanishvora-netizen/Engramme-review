@@ -26,6 +26,13 @@ C = "The Atlas project deadline is March 3."
 D = "The Atlas project budget is 500 dollars."
 SUMMARY = "Project Atlas: ..."
 
+# R21: API.md's IDs are letters, digits and '-'. The service also caps them at 200 characters.
+VALID_IDS = ["u1", "gmail", "item-17", "basic-123456-ab12-u0", "-", "AZaz09", "x" * 200]
+INVALID_IDS = [  # one per character class outside the grammar, then one past the cap
+    "", "u_1", "u.1", "u 1", "u\t1", "u1\n", "u/1", "u:1", "u@1", "u+1", "u%41", "u\u00e9", "u\u0661",
+    "u\x00", "\ud800", "x" * 201,
+]
+
 
 def facts(*texts: str) -> list[Fact]:
     out = []

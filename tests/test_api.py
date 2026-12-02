@@ -4,7 +4,7 @@ import json
 import secrets
 import socket
 import time
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 import aiohttp
 import asyncpg
@@ -16,7 +16,7 @@ from app.config import Config
 from app.db import create_pool
 from app.engine import Engine
 from app.model import PERMANENT
-from tests.helpers import A, B, C, D, TEST_DATABASE_URL, seed, summarize
+from tests.helpers import A, B, C, D, INVALID_IDS, TEST_DATABASE_URL, VALID_IDS, seed, summarize
 
 ITEM = ("u1", "gmail", "i1")
 BASE = {"user_id": "u1", "source_id": "gmail", "item_id": "i1", "version": 1, "kind": "upsert",
@@ -194,6 +194,40 @@ async def test_path_ids_postgres_cannot_store_are_400(client):   # R11, for IDs 
                          ("GET", "/v1/users/u%00/recall?q=x"), ("GET", "/v1/users/u1/memories/mem_a_%00")]:
         r = await client.request(method, path)
         assert r.status == 400 and "error" in await r.json(), path
+
+
+# Past Postgres's btree row limit (about 2,700 bytes), and random, so it does not compress below it.
+HUGE_ID = secrets.token_hex(2000)
+ID_ROUTES = [("DELETE", "/v1/users/{}/items/gmail/i1"), ("DELETE", "/v1/users/u1/items/{}/i1"),
+             ("DELETE", "/v1/users/u1/items/gmail/{}"), ("POST", "/v1/users/{}/sources/gmail/disconnect"),
+             ("POST", "/v1/users/u1/sources/{}/connect"), ("GET", "/v1/users/{}/recall?q=x"),
+             ("GET", "/v1/users/{}/memories"), ("GET", "/v1/users/{}/memories/mem_a_1")]
+
+
+async def test_ids_outside_the_api_grammar_are_400(client, engine, pg):   # R21
+    for value in INVALID_IDS + [HUGE_ID]:
+        for field in ("user_id", "source_id", "item_id"):
+            r = await client.post("/v1/events", data=json.dumps(BASE | {field: value}))
+            assert r.status == 400 and "error" in await r.json(), (field, value[:20])
+        if value in ("", "\ud800"):
+            continue   # no route matches an empty segment, and a lone surrogate has no percent-encoding
+        for method, route in ID_ROUTES:
+            path = route.format(quote(value, safe=""))
+            r = await client.request(method, path)
+            assert r.status == 400 and "error" in await r.json(), (method, path[:80])
+    assert await engine.drain(5)
+    assert await pg.fetchval("SELECT count(*) FROM items") == 0
+    assert await pg.fetchval("SELECT count(*) FROM sources") == 0
+
+
+async def test_ids_in_the_api_grammar_are_accepted(client):   # R21
+    for value in VALID_IDS:
+        r = await client.post("/v1/events", json=BASE | {"user_id": value, "source_id": value, "item_id": value})
+        assert r.status == 200, value
+        for method, route in ID_ROUTES:
+            path = route.format(value)
+            r = await client.request(method, path)
+            assert r.status == (404 if path.endswith("/mem_a_1") else 200), (method, path)
 
 
 async def test_health_is_503_until_ready(unready_client):   # Review Focus 4

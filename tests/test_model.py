@@ -1,4 +1,8 @@
+from types import SimpleNamespace
+
 import pytest
+from harness_lib.scenarios import SCENARIOS, Run
+from harness_lib.workload import SOURCES
 
 from app.model import (
     PERMANENT,
@@ -13,6 +17,13 @@ from app.model import (
     diff_facts,
     summary_id,
 )
+from tests.helpers import INVALID_IDS, VALID_IDS
+
+ID_FIELDS = ("user_id", "source_id", "item_id")
+
+
+def upsert(**patch) -> dict:
+    return {"user_id": "u1", "source_id": "s", "item_id": "i", "version": 1, "kind": "upsert", "content": "x"} | patch
 
 
 def test_parse_valid_upsert_and_delete():
@@ -40,9 +51,31 @@ def test_parse_rejects_text_postgres_cannot_store(patch):   # R11: NUL and lone 
 
 
 def test_parse_accepts_any_other_unicode():
-    body = {"user_id": "u-é", "source_id": "s", "item_id": "i", "version": 1, "kind": "upsert",
+    body = {"user_id": "u1", "source_id": "s", "item_id": "i", "version": 1, "kind": "upsert",
             "content": "Ana \U0001f469\u200d\U0001f4bb \u2028 tab\there"}
     assert Event.parse(body).content == "Ana \U0001f469\u200d\U0001f4bb \u2028 tab\there"
+
+
+@pytest.mark.parametrize("value", VALID_IDS)
+def test_parse_accepts_ids_in_the_api_grammar(value):   # R21
+    for field in ID_FIELDS:
+        assert getattr(Event.parse(upsert(**{field: value})), field) == value
+
+
+@pytest.mark.parametrize("value", INVALID_IDS)
+def test_parse_rejects_ids_outside_the_api_grammar(value):   # R21
+    for field in ID_FIELDS:
+        with pytest.raises(ValueError, match=field):
+            Event.parse(upsert(**{field: value}))
+
+
+@pytest.mark.parametrize("scenario", sorted(SCENARIOS))
+def test_parse_accepts_every_id_the_harness_generates(scenario):   # R21
+    run = Run(SimpleNamespace(seed=999_999, policy=PERMANENT, service=None), scenario)
+    for user_id in run.users(10):
+        for source_id in SOURCES:
+            key = run.workload.new_item_key(user_id, source_id)
+            assert Event.parse(upsert(**dict(zip(ID_FIELDS, key)))).key == key
 
 
 def test_parse_accepts_the_largest_bigint_version():   # R6: versions are stored as BIGINT
