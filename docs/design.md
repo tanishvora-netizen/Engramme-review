@@ -2,7 +2,7 @@
 
 The service turns each user's source items into atomic and summary memories. Postgres 16 holds all state with `fsync` and `synchronous_commit` left on, so a commit is on disk before it returns. `POSTGRES_INITDB_ARGS` in `docker-compose.yml` and `scripts/test-db.sh` sets C collation, so text compares in byte order. Under `en_US.utf8`, comparing IDs in some writing systems takes time quadratic in their length. The setting applies only when initdb creates the data volume.
 
-One Python 3.12 asyncio process serves HTTP on port 8080 and runs up to `SIDECAR_MAX_INFLIGHT` sidecar jobs, 20 by default. The [README](../README.md) has the summary and the decisions table, and [verification.md](verification.md) records what was run and measured. Part 2 is in [STATISTICS.md](../STATISTICS.md).
+One Python 3.12 asyncio process serves HTTP on port 8080 and runs up to `SIDECAR_MAX_INFLIGHT` sidecar jobs, 20 by default. The [README](../README.md) has the summary and the decisions table, and [verification.md](verification.md) records what was run and measured.
 
 ## Data model and lineage
 
@@ -158,7 +158,7 @@ A mark during the job changes `gen`, so the row stays and the topic runs again. 
 | Unexpected exception, such as a Postgres error | Retry, log the traceback |
 | Any other status, such as 400 | Log and drop the job |
 
-A retry gives back its slot, sleeps 50 ms doubling up to 2 s, times a random factor from 0.5 to 1.5, and goes to the front of its queue. Retries have no limit. After eight failed sidecar calls in a row across all jobs, the engine warns once that the sidecar may be down. The next result or non-retryable status logs that it is back. A job that fails eight times outside the sidecar logs one warning of its own. A dropped job leaves its item pending, or its topic dirty, until the next write to it or the next restart.
+A retry gives back its slot, sleeps 50 ms doubling up to 2 s, times a random factor from 0.5 to 1.5, and goes to the front of its queue. Retries have no limit. A dropped job leaves its item pending, or its topic dirty, until the next write to it or the next restart.
 
 The client opens a new TCP connection for each call. [verification.md](verification.md) explains why.
 
@@ -166,11 +166,11 @@ The client opens a new TCP connection for each call. [verification.md](verificat
 
 Whenever a slot is free, the dispatcher asks `Scheduler.next_job` for a job. Work waits in three lanes, each a line of FIFO queues that take turns, one job per turn:
 
-- `live`: one queue per user and source, while it holds 32 items or fewer.
-- `bulk`: the same queues while they hold more than 32.
+- `live`: one queue per user and source, from when it becomes non-empty until its first turn.
+- `bulk`: the same queues after that turn, until they empty.
 - `consolidate`: one queue per user, of topics whose debounce has ended.
 
-A queue that crosses 32 moves to the back of the other lane.
+An emptied queue leaves its lane, and its next item or retry puts it back in `live`.
 
 Each `next_job` call takes the next slot of the cycle `live`, `live`, `live`, `bulk`, `bulk`, `consolidate`. If that lane has nothing ready, the call falls back in a fixed order:
 
@@ -184,13 +184,12 @@ No slot idles while any lane has work. `bulk` keeps two turns in six while live 
 
 ### How long a live event waits
 
-A live event waits for a slot to free, then for one turn of every other non-empty `live` queue, and for the `bulk` and `consolidate` turns in between. A queue that becomes non-empty joins the back of the lane, and a queue serves one item per turn, so a second event in the same queue waits a further round. A retried call goes back to the front of its queue, but a queue it left empty rejoins the back of the lane. The wait therefore grows with the number of non-empty queues of 32 items or fewer, not with the size of a backfill. [verification.md](verification.md#live-events-during-a-wide-ingest) has the measurements behind these numbers.
+An event that makes its queue non-empty waits for the first turn of each queue that did so before it, however many queues wait in `bulk`. The earlier rule kept every queue of 32 items or fewer in `live`, so a minute into a wide ingest at 200 events/s a lone live event waited a round of about 1,400 queues: 11.4 s at p95, against 0.26 s now. Two cases are still slow:
 
-- A concentrated backfill, the harness's `backfill` scenario, is one long queue in `bulk`, so `live` holds little more than the live events' own queues. Live events were recallable in 0.30 s at p95 in the harness, and in 0.73 s at p95 beside a 20,000-item backfill.
-- A wide ingest at a moderate rate is the slow case. At 200 events/s over 500 users and 3 sources, extraction completes about 130 items/s, so the backlog grows by about 70 items/s, spread as a few items over up to 1,500 queues, all in `live`. A round of about 1,400 queues took about 11 s, and a lone live event sent 60 s into the ingest waited 11.4 s at p95. From 1 s in, while the queues were still filling, a lone event waited 4.3 s at p95. Probes sent to two users in turn, as the harness sends them, waited 35.4 s at p95 and 43.9 s at most, because each user's queue held several of them.
-- A faster wide ingest is no better. As fast as the writers could send, 1,438 events/s, every queue held items within seconds, and probes sent as the harness sends them, from 1 s in, waited 44.1 s at p95 and 44.2 s at most. Most were found 40 to 55 s into the ingest, about when the busy queues passed 32 items and moved to `bulk`. Once the ingest stops, each queue moves back to `live` as it drains to 32 items, so the slow case should return until the backlog is gone; that part was not measured.
+- Early in a wide ingest, nearly every event starts a queue, and queues join `live` faster than its three turns in six serve them. At 200 events/s, `live` took 30 to 60 s to catch up.
+- An event that joins a waiting queue runs after the items ahead of it, one per round of `bulk`. At 1,370 events/s, a round took about 15 s.
 
-A fix, not implemented: serve only the first item of a newly non-empty queue from `live`, and move a queue that is still non-empty after its turn to `bulk`. `live` then holds only queues whose first item has not run yet, so a live event waits behind other new arrivals rather than behind every backlogged queue, and a backlog of any size shares the `bulk` turns.
+[verification.md](verification.md#live-events-during-a-wide-ingest) has the runs.
 
 ### Debounce
 
@@ -212,7 +211,3 @@ Every write that can change a topic's visible key set marks the topic, and the s
 5. Start the dispatcher and set the ready flag.
 
 If step 3 or 4 fails, the process drops the pool, waits 1 s, and starts again at step 2. Recovered topics get new timers, so each is ready 0.5 s after recovery. A call in flight at a kill left no commit, so its item is still pending or its topic still dirty, and step 4 queues it again.
-
-## At 100 times the data
-
-With several app processes, each job would hold one of 20 `pg_try_advisory_lock` keys for the duration of its sidecar call, and workers would claim pending items with `FOR UPDATE SKIP LOCKED`. Stored summary lineage would need updates in `_apply_facts`, `set_connected`, and `commit_topic`, because backers, connections, and members all change it. `GET /memories` would page in SQL with `WHERE id > $cursor ORDER BY id LIMIT $limit`.
