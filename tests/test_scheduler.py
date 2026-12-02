@@ -49,13 +49,25 @@ def test_summaries_get_one_call_in_six_while_only_a_backfill_waits():
 
 
 def test_live_keeps_three_calls_in_six_beside_a_backfill():
+    # No topic is ready, so the consolidate slot falls back to live before bulk: live gets its
+    # three slots plus that one.
     s = Scheduler()
     for i in range(1000): s.add_item(("u1", "bulk", f"b{i}"))
     for q in range(50):
         for i in range(20): s.add_item(("u2", f"live{q}", f"l{q}-{i}"))
     lanes = _lanes_of(s, [s.next_job(0.0) for _ in range(600)])
     live = sum(lane.startswith("live") for lane in lanes)
-    assert live >= 300 and lanes.count("bulk") >= 200 and live + lanes.count("bulk") == 600
+    assert live == 400 and lanes.count("bulk") == 200
+
+
+def test_summaries_get_one_call_in_six_beside_live_work():
+    # No bulk queue: an empty bulk slot falls back to live before consolidate.
+    s = Scheduler()
+    for q in range(50):
+        for i in range(20): s.add_item(("u2", f"live{q}", f"l{q}-{i}"))
+    for i in range(200): s.mark_topic("u9", f"t{i}", 0.0)
+    lanes = _lanes_of(s, [s.next_job(10.0) for _ in range(600)])
+    assert lanes.count("consolidate") == 100 and sum(lane.startswith("live") for lane in lanes) == 500
 
 
 def test_only_topics_ready_every_call_consolidates():

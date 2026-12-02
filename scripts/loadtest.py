@@ -52,6 +52,7 @@ from harness_lib.workload import PROJECTS, SOURCES, Event, Workload
 WINDOW_S = 10.0  # ack-rate window
 WRITE_DEADLINE_S = 180.0  # the harness's: a write not acknowledged by then is an error
 PROBE_TIMEOUT_S = 60.0  # the harness's poller gives up after this
+MIN_GATED_SAMPLES = 20  # recall windows smaller than this are reported, not gated
 JSON_HEADERS = {"Content-Type": "application/json"}
 ItemKey = tuple[str, str, str]
 
@@ -133,7 +134,10 @@ def recall_sampler(base_url: str, rate: float, queries: dict[str, list[str]], st
     """Child process: GET recall `rate` times a second, each for a random user and one of that
     user's facts, until `stop` is set. Sends back (start, seconds, status, n_results) per
     request, plus requests skipped because too many were outstanding, plus its CPU seconds."""
-    samples, skipped = asyncio.run(_sample_recall(base_url, rate, queries, stop))
+    try:
+        samples, skipped = asyncio.run(_sample_recall(base_url, rate, queries, stop))
+    except KeyboardInterrupt:  # Ctrl+C reaches the whole process group; the parent reports it
+        return
     conn.send({"samples": samples, "skipped": skipped, "cpu_s": time.process_time()})
     conn.close()
 
@@ -649,7 +653,11 @@ def main() -> int:
     parser.add_argument("--out", help="write the results here as JSON")
     args = parser.parse_args()
 
-    results = asyncio.run(LoadTest(args).run())
+    try:
+        results = asyncio.run(LoadTest(args).run())
+    except KeyboardInterrupt:
+        print("interrupted; no results", file=sys.stderr)
+        return 130
     if args.out:
         with open(args.out, "w") as f:
             json.dump(results, f, indent=1, default=str)
@@ -662,12 +670,17 @@ def verdict(results: dict) -> bool:
     sends = [main] + ([backfill] if backfill else [])
     ack_rate = sum(p["events"] for p in sends) / sum(p["seconds"] for p in sends)
     checks = [(f"ingest {ack_rate:.0f} events/s acknowledged (floor 200)", ack_rate >= 200)]
-    # The whole run is mostly drain, so each window with writes in flight is gated on its own too.
-    phases = results["recall_sampler"]["phases"]
-    for name in ("whole run", "main ingest", "backfill"):
-        if name in phases:
-            p95 = phases[name]["p95_ms"]
-            checks.append((f"recall p95 {p95:.1f} ms, {name} (floor 150 ms)", p95 < 150))
+    # Gate the worst window, not just the whole run, which is mostly drain. A window with fewer
+    # than MIN_GATED_SAMPLES samples is too small for a p95 (it is then nearly the max).
+    phases = {name: row for name, row in results["recall_sampler"]["phases"].items()
+              if row["n"] >= MIN_GATED_SAMPLES}
+    if phases:
+        worst = max(phases, key=lambda name: phases[name]["p95_ms"])
+        p95, whole = phases[worst]["p95_ms"], phases.get("whole run", {}).get("p95_ms", math.nan)
+        checks.append((f"recall p95 {p95:.1f} ms in the worst window, {worst} (whole run {whole:.1f} ms; "
+                       f"floor 150 ms)", p95 < 150))
+    else:
+        checks.append(("recall: no window has enough samples for a p95", False))
     checks += [
         (f"no write errors ({results['writes']['n_errors']})", not results["writes"]["n_errors"]),
         (f"recall errors {results['recall_sampler']['errors']}", not results["recall_sampler"]["errors"]),

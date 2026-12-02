@@ -5,11 +5,11 @@ showed. All runs used one Linux machine, which [Environment](#environment) descr
 numbers come from commands I ran by hand, outside the harness and the repo's scripts. The text
 marks each of them as manual.
 
-Runs 1 to 7 and the heavier crash test used app code at commit `cbd6c6f`. Two performance
-changes came after them. The first made the sidecar client open a new connection for each call,
-as [H1](#h1-why-a-sidecar-call-took-166-ms) explains. The second changed the scheduler's lane
-cycle, as [the scheduler change](#the-scheduler-change-before-and-after) explains. Run 8 came
-after the first change, and run 9 after the second.
+Runs 1 to 7 and the heavier crash test used the app code as it was before any performance
+work. Two performance changes came after them. The first made the sidecar client open a new
+connection for each call, as [H1](#h1-why-a-sidecar-call-took-166-ms) explains. The second
+changed the scheduler's lane cycle, as [the scheduler change](#the-scheduler-change-before-and-after)
+explains. Run 8 came after the first change, and run 9 after the second.
 
 ## Every run passed
 
@@ -175,7 +175,7 @@ Extraction is faster after the change, as H1 explains.
 ### Run 9, all scenarios after the scheduler change
 
 `starter-kit/harness run --scenario all` passed 8 of 8 scenarios with random seed 1195. The app
-code was at `a8426fd`.
+code had both performance changes, and nothing later.
 
 | Scenario | Result | Duration | Events | Converged | Other | Sidecar ext / cons / 429 / 503 / 400 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -246,9 +246,12 @@ The take-home sets these targets for 200,000 items across 500 users on a laptop:
 - The service converges within 10 s plus 1 s per 100 events, counted from the last
   acknowledgement. This is the harness's deadline.
 
-**Every target was met in one full run of 200,000 items across 500 users**, with app code at
-`a8426fd` and seed 2026. The run before the scheduler change also met every target. It is the
-"before" column in [the scheduler change](#the-scheduler-change-before-and-after).
+**Every target was met in one full run of 200,000 items across 500 users**, with seed 2026 and
+the app code right after the scheduler change, the second performance change. The run before
+the scheduler change, with only the sidecar connection fix, also met every target. It is the
+"before" column in [the scheduler change](#the-scheduler-change-before-and-after). App changes
+made after these runs (the ID grammar checks and the sidecar outage warnings) were not
+load-tested.
 
 | Target | Floor | Measured | What limits it |
 | --- | --- | --- | --- |
@@ -256,7 +259,7 @@ The take-home sets these targets for 200,000 items across 500 users on a laptop:
 | Recall p95 (p99), whole run, 34,361 samples | 150 ms | **44.8 ms** (60.3 ms) | Each recall loads all of the user's memories, about 380. The rest is queueing in the event loop and Postgres, which also serve the convergence polling |
 | Recall p95 (p99), worst window, the backfill sends | 150 ms | 74.8 ms (185.8 ms) | Unexplained. The recall section below has the details |
 | Recall p95 (p99) while the 180,000 were sent | 150 ms | 20.4 ms (39.9 ms) | As for the whole run. Users were still small, because extraction lags ingest |
-| Live event recallable during the 20,000-item backfill, p95 of 20 | 5 s | **0.73 s** (p50 0.36 s, max 0.94 s) | One sidecar call. For the backfill's own user, probably also its commit waiting on that user's lock. The 0.25 s polling step rounds both up to the next poll |
+| Live event recallable during the 20,000-item backfill, p95 of 20 | 5 s | **0.73 s** (p50 0.36 s, max 0.94 s) | One sidecar call. For the backfill's own user, a hypothesis: also its commit waiting on that user's lock. The 0.25 s polling step rounds both up to the next poll |
 | Converged after the main 180,000 events | 1,810 s | **1,461 s** (extraction drained at 1,428 s) | Sidecar slots. They completed 139 calls/s, and consolidation took 15.9% of them |
 | Converged after the backfill (20,020 events) | 210 s | **139 s** (drained at 139 s) | Sidecar slots, nearly all spent on extraction at 141 items/s |
 
@@ -379,7 +382,9 @@ queueing. Three windows differ in what else runs.
   polling made 41.6 list calls/s. It used 37% of the app's core and 69% of a core in Postgres.
   Manual `docker stats` samples during this drain show the app at a median of 73% of a core and
   Postgres at 81%. The earlier run, whose check was lighter, used 44% and 47%, and its recall
-  p95 was 24.5 ms against 43.7 ms here. A harness that polls the same way would see the same.
+  p95 was 24.5 ms against 43.7 ms here. The polling is the likely cause of the higher recall
+  p95, but the job mix and the database size also changed between the runs, as the scheduler
+  change section lists. A harness that polls this way adds the polling's load too.
 - **Backfill sends, unexplained.** This is the only window with both full-size users and writes
   in flight, at 1,470/s. No measurement here explains its p95 of 75 ms, or the 68 ms of the
   earlier run. It is not the backfill user's own recall. Almost none of that user's 20,000 items
@@ -420,15 +425,23 @@ the third at 0.65 s, and the fourth at 0.94 s.
 
 So the backfill user's probes were seen about one poll later. Recall is not the cause. When the
 last probe was found, 11.3 s in, 16,080 acknowledged items were not yet extracted, so that
-user's recall was still ordinary-sized. The likely cause is that its commit waited for the
-user's lock. Every extraction commit takes its user's advisory lock, and here 20 slots are
-committing backfill items of that one user.
+user's recall was still ordinary-sized. My hypothesis is that its commit waited for the user's
+lock. Every extraction commit takes its user's advisory lock, and here 20 slots are committing
+backfill items of that one user. No measurement timed the probes' own commits.
 
-A separate, unreported manual run had 20 users and a 6,000-item backfill, and I sampled Postgres
-about 4 times a second. Throughout the backfill's 3.9 s of sends, 6 to 14 connections, median
-12, were waiting on an advisory lock. Almost none waited after the sends, when commits are fast
-again. In that run most probes went out after the sends. The backfill user's probes were seen on
-the second poll 7 times in 10, and the other user's 9 times in 10. In the full run, all 20
+The evidence for the hypothesis is a separate, unreported manual run of the load test. While it
+ran, a shell loop counted the connections waiting on an advisory lock, about 4 times a second:
+
+```bash
+.venv/bin/python scripts/loadtest.py --users 20 --items 8000 --backfill-items 6000 --probes 20 --seed 5
+# alongside, in a loop:
+docker exec engramme-db-1 psql -U postgres -At -c "SELECT count(*) FILTER (WHERE wait_event_type = 'Lock' AND wait_event = 'advisory') FROM pg_stat_activity"
+```
+
+Throughout the backfill's 3.9 s of sends, 6 to 14 connections, median 12, were waiting on an
+advisory lock. Almost none waited after the sends, when commits are fast again. In that run
+most probes went out after the sends. The backfill user's probes were seen on the second poll 7
+times in 10, and the other user's 9 times in 10. In the full run, all 20
 probes went out while the backfill was still being sent, over 13.6 s of sends.
 
 The earlier run, before the scheduler change, did not record probes per user. Its latencies were
@@ -442,9 +455,9 @@ on average. That caps extraction at 160 calls/s. During the main drain the servi
 calls/s. That is the median of the drain's full 60 s windows, which ranged from 137.8 to 146.7.
 Another 2% of calls failed with a 503, and each of them also held a slot for its full latency.
 The rest of the gap is time that a job holds its slot outside the call, to read the item,
-connect, and commit the result. That time grew under the convergence polling, which kept the
-app's event loop and Postgres busier, as the recall section shows. The earlier run, with a
-lighter check, completed 148 calls/s.
+connect, and commit the result. The earlier run completed 148 calls/s. Why this run completed
+fewer was not measured. The scheduler change section below gives the hypothesis and what else
+changed between the two runs.
 
 Consolidation took one call in six while items waited. That was 34,032 consolidations against
 180,000 extractions, or 15.9% of completed calls. Extraction ran at 118 items/s, the median of
@@ -474,9 +487,9 @@ live lane keeps at least three calls in six whenever it has work.
 
 The table compares the main phase of one run each, with 180,000 items and seed 2026.
 
-| | Before (`0f7d5dc`) | After (`a8426fd`) |
+| | Before the scheduler change | After it |
 | --- | --- | --- |
-| Consolidations (rebuilds) | about 57,450 | 34,032 |
+| Consolidations (rebuilds) | 57,450 (see below) | 34,032 |
 | Consolidation share of completed calls | 24.2% | 15.9% |
 | Rebuilds per topic (5,000 topics) | 11.5 | 6.8 |
 | Completed sidecar calls/s in the drain | 148 | 139 |
@@ -484,15 +497,34 @@ The table compares the main phase of one run each, with 180,000 items and seed 2
 | Extraction drained after the last acknowledgement | 1,515 s | 1,428 s |
 | Converged after the last acknowledgement (deadline 1,810 s) | 1,536 s (15% margin) | 1,461 s (19% margin) |
 
-The convergence check changed between the two runs as well. Before, it started once extraction
-had drained, and it re-checked only the users that still differed, 8 at a time. After, it polls
-the way the harness does. That heavier check probably cost the 6% of sidecar throughput that was
-lost, from 148 to 139 calls/s. Nothing else in the service's load changed, and the CPU use of
-the app and of Postgres rose by about what the polling uses alone. So the scheduler change
-gained more than the 75 s that this table shows. At 148 calls/s and a 15.9% consolidation share,
-extraction would run at about 124 items/s and drain about 1,350 s after the last
-acknowledgement. That is an estimate. The earlier run's 15% margin was measured with the lighter
-check, so it was optimistic for a harness that polls this way.
+The before column's 57,450 consolidations come from a manual read of the sidecar's counters
+just after the main phase converged, when the backfill phase had begun and 316 of its items had
+been extracted. The whole run, backfill included, made 57,463, so the main phase made between
+57,437 and 57,450. The share and the rebuilds per topic use 57,450.
+
+Three other things changed between the two runs, so the table does not isolate the scheduler:
+
+- **The convergence check.** Before, it started once extraction had drained, and it re-checked
+  only the users that still differed, 8 at a time. After, it polls the way the harness does,
+  for the whole drain.
+- **The job mix.** Fewer of the calls were consolidations, and a consolidation job and an
+  extraction job can spend different times holding a slot outside the call.
+- **The database size.** The second run started with 435,574 item rows, 834 MB, left by earlier
+  runs. The first started with about 158,000: a manual count found 358,162 rows after it, and
+  it had added 200,020.
+
+The completed calls/s fell from 148 to 139, about 6%. My hypothesis is that the heavier
+convergence check caused most of that, but this was not measured. The CPU numbers only partly
+support it. In a manual replay of the polling alone, it used 37% of the app's core and 69% of a
+Postgres core. During the second run's drain the app used 29 points more than in the first run
+(73% against 44%), close to the polling's own cost, but Postgres used only 34 points more (81%
+against 47%), about half of the polling's cost.
+
+If the hypothesis holds, the scheduler change gained more than the 75 s that the table shows. At
+148 calls/s and a 15.9% consolidation share, extraction would run at about 124 items/s and drain
+about 1,350 s after the last acknowledgement. Both statements rest on the hypothesis. Either
+way, the earlier run's 15% margin was measured with the lighter check, which differs from how
+the harness polls.
 
 ### H1. Why a sidecar call took 166 ms
 
