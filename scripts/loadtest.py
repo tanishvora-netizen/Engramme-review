@@ -50,7 +50,7 @@ from harness_lib.workload import PROJECTS, SOURCES, Event, Workload
 WINDOW_S = 10.0
 WRITE_DEADLINE_S = 180.0  # the harness's: a write not acknowledged by then is an error
 PROBE_TIMEOUT_S = 60.0  # the harness's poller gives up after this
-MIN_GATED_SAMPLES = 20
+MIN_GATED_SAMPLES = math.ceil(100 / (100 - 95))  # the smallest n whose nearest-rank p95 is not the maximum
 JSON_HEADERS = {"Content-Type": "application/json"}
 ItemKey = tuple[str, str, str]
 
@@ -446,7 +446,7 @@ class LoadTest:
         polls: list[asyncio.Task] = []
         probe_events: list[Event] = []
         found: list[tuple[float, int]] = []
-        probes_sent = t0
+        last_probe_ack = t0
 
         async def poll(user: str, fact: str, acked_at: float) -> None:
             while time.monotonic() - acked_at < PROBE_TIMEOUT_S:
@@ -473,9 +473,9 @@ class LoadTest:
             fact = wl.fact("project", self.rng.choice(PROJECTS), amount=9_000_000 + i)
             event = wl.upsert(wl.new_item_key(user, "gmail"), 1, [fact])
             if await writer.send(event):
+                last_probe_ack = time.monotonic()
                 probe_events.append(event)
-                polls.append(asyncio.create_task(poll(user, fact, time.monotonic())))
-            probes_sent = time.monotonic()
+                polls.append(asyncio.create_task(poll(user, fact, last_probe_ack)))
             await asyncio.sleep(0.5)
         acked = await sender
         await asyncio.gather(*polls)
@@ -492,11 +492,11 @@ class LoadTest:
         last_found = max(found, default=(math.nan, -1))
         summary["unextracted_when_last_probe_found"] = last_found[1]
         print(f"[backfill] live probes: {len(latencies)} recallable after p50 {summary['live_p50_s']:.2f} s, "
-              f"p95 {summary['live_p95_s']:.2f} s, max {max(latencies):.2f} s; the last probe went out "
-              f"{probes_sent - t0:.1f} s into the backfill, whose sends took {sent_at[0] - t0:.1f} s; "
+              f"p95 {summary['live_p95_s']:.2f} s, max {max(latencies):.2f} s; the last probe was acknowledged "
+              f"{last_probe_ack - t0:.1f} s into the backfill, whose sends took {sent_at[0] - t0:.1f} s; "
               f"when the last probe was found ({last_found[0] - t0:.1f} s in), {last_found[1]} acknowledged "
               f"items were not yet extracted", flush=True)
-        last_write = max(sent_at[0], probes_sent)
+        last_write = max(sent_at[0], last_probe_ack)
         summary.update(await self.drain_and_converge(rsession, "backfill", [heavy, other], t0, last_write,
                                                      len(acked) + len(probe_events)))
         self.phases.append(("backfill drain", t1, time.monotonic()))
@@ -623,16 +623,19 @@ def verdict(results: dict) -> bool:
     main, backfill = results["main"], results.get("backfill")
     sends = [main] + ([backfill] if backfill else [])
     ack_rate = sum(p["events"] for p in sends) / sum(p["seconds"] for p in sends)
-    checks = [(f"ingest {ack_rate:.0f} events/s acknowledged (floor 200)", ack_rate >= 200)]
-    phases = {name: row for name, row in results["recall_sampler"]["phases"].items()
-              if row["n"] >= MIN_GATED_SAMPLES}
-    if phases:
-        worst = max(phases, key=lambda name: phases[name]["p95_ms"])
-        p95, whole = phases[worst]["p95_ms"], phases.get("whole run", {}).get("p95_ms", math.nan)
-        checks.append((f"recall p95 {p95:.1f} ms in the worst window, {worst} (whole run {whole:.1f} ms; "
-                       f"floor 150 ms)", p95 < 150))
-    else:
-        checks.append(("recall: no window has enough samples for a p95", False))
+    checks: list[tuple[str, bool | None]] = [
+        (f"ingest {ack_rate:.0f} events/s acknowledged (floor 200)", ack_rate >= 200)
+    ]
+    windows = results["recall_sampler"]["phases"]
+    send_windows = ["main ingest"] + (["backfill"] if backfill else [])
+    samples = {name: 0 for name in send_windows} | {name: row["n"] for name, row in windows.items()}
+    p95s = {name: windows[name]["p95_ms"] for name, n in samples.items() if n >= MIN_GATED_SAMPLES}
+    if p95s:
+        worst = max(p95s, key=p95s.get)
+        checks.append((f"recall p95 {p95s[worst]:.1f} ms in the worst window, {worst} "
+                       f"(whole run {p95s.get('whole run', math.nan):.1f} ms; floor 150 ms)", p95s[worst] < 150))
+    checks += [(f"recall p95, {name} (not gated, n={n})", False if name in send_windows else None)
+               for name, n in samples.items() if n < MIN_GATED_SAMPLES]
     checks += [
         (f"no write errors ({results['writes']['n_errors']})", not results["writes"]["n_errors"]),
         (f"recall errors {results['recall_sampler']['errors']}", not results["recall_sampler"]["errors"]),
@@ -647,8 +650,8 @@ def verdict(results: dict) -> bool:
              backfill["converged"]),
         ]
     for text, ok in checks:
-        print(f"[floor] {'PASS' if ok else 'FAIL'}  {text}")
-    return all(ok for _, ok in checks)
+        print(f"[floor] {'SKIP' if ok is None else 'PASS' if ok else 'FAIL'}  {text}")
+    return all(ok or ok is None for _, ok in checks)
 
 
 if __name__ == "__main__":
