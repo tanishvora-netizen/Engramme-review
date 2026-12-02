@@ -64,8 +64,13 @@ class SidecarClient:
         """The JSON object of a 200 reply. A 200 whose body is not a JSON object is retryable:
         the call is deterministic, so a garbled reply was a transport fault."""
         if self._session is None:
+            # force_close: a fresh connection per call. The kit's sidecar (http.server) sends a
+            # reply's headers and body in two writes with Nagle on. On a reused connection Linux
+            # delays the ACK of the headers by up to 40 ms and the body waits for it, which made
+            # calls average 166 ms instead of 125 ms. A new connection ACKs at once (H1 in
+            # docs/verification.md).
             self._session = aiohttp.ClientSession(
-                connector=aiohttp.TCPConnector(limit=CONNECTION_LIMIT), timeout=self._timeout
+                connector=aiohttp.TCPConnector(limit=CONNECTION_LIMIT, force_close=True), timeout=self._timeout
             )
         try:
             async with self._session.post(self._base_url + path, json=payload) as resp:

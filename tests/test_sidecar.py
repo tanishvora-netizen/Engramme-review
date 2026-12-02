@@ -1,5 +1,7 @@
 import contextlib
 import random
+import statistics
+import time
 
 import pytest
 from aiohttp import web
@@ -20,6 +22,23 @@ async def test_extract_and_consolidate(sidecar_url):
         assert (await c.consolidate(three)).startswith("Project Atlas: ")
     finally:
         await c.close()
+
+
+async def test_calls_do_not_wait_for_a_delayed_ack(sidecar_url):
+    """The kit's sidecar (http.server) writes a reply's headers and body in two sends, with Nagle
+    on. On a reused connection the client delays its ACK of the headers (up to 40 ms on Linux),
+    and the body waits for that ACK. With a zero-latency sidecar a call must take far less."""
+    await admin_config(sidecar_url, latency_min_ms=0, latency_max_ms=0, failure_rate=0.0)
+    c = SidecarClient(sidecar_url)
+    took = []
+    try:
+        for _ in range(20):
+            started = time.perf_counter()
+            await c.extract("Ana is leading the Atlas project.")
+            took.append(time.perf_counter() - started)
+    finally:
+        await c.close()
+    assert statistics.median(took) < 0.02, took  # about 0.044 s per call on a kept-alive connection
 
 
 async def test_transient_failures_are_retryable(sidecar_url):
