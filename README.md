@@ -86,7 +86,7 @@ A read shows an atomic if at least one of its backers comes from a connected sou
 
 ### What a 2xx promises
 
-A 2xx means the write's transaction has committed, and Postgres's default settings flush each commit to disk. For an upsert, the 2xx means the event is stored, or ignored as a duplicate, an older version, or an event for a forgotten item. Extraction follows in the background. After a 2xx for an upstream delete, a user delete, or a disconnect, every later read is already clean. Every write is idempotent. A malformed request, such as an ID that is not 1 to 200 characters, each `-` or `str.isalnum()`, gets a 400.
+A 2xx means the write's transaction has committed, and Postgres's default settings flush each commit to disk. For an upsert, the 2xx means the event is stored, or ignored as a duplicate, an older version, or an event for a forgotten item. Extraction follows in the background. After a 2xx for an upstream delete, a user delete, or a disconnect, every later read is already clean. Every write is idempotent. A malformed request gets a 400, such as an ID that is empty, longer than 200 characters, or holds a NUL or a lone surrogate, which Postgres text cannot store. Any other character is allowed in an ID.
 
 ### Edits and deletes
 

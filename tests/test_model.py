@@ -56,13 +56,13 @@ def test_parse_accepts_any_other_unicode():
 
 
 @pytest.mark.parametrize("value", VALID_IDS)
-def test_parse_accepts_ids_in_the_api_grammar(value):
+def test_parse_accepts_any_storable_id_up_to_200_characters(value):
     for field in ID_FIELDS:
         assert getattr(Event.parse(upsert(**{field: value})), field) == value
 
 
 @pytest.mark.parametrize("value", INVALID_IDS)
-def test_parse_rejects_ids_outside_the_api_grammar(value):
+def test_parse_rejects_ids_that_are_empty_too_long_or_unstorable(value):
     for field in ID_FIELDS:
         with pytest.raises(ValueError, match=field):
             Event.parse(upsert(**{field: value}))

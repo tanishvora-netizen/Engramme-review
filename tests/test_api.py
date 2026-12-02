@@ -201,12 +201,12 @@ ID_ROUTES = [("DELETE", "/v1/users/{}/items/gmail/i1"), ("DELETE", "/v1/users/u1
              ("GET", "/v1/users/{}/memories"), ("GET", "/v1/users/{}/memories/mem_a_1")]
 
 
-async def test_ids_outside_the_api_grammar_are_400(client, engine, pg):
+async def test_ids_that_are_empty_too_long_or_unstorable_are_400(client, engine, pg):
     for value in INVALID_IDS + [HUGE_ID]:
         for field in ("user_id", "source_id", "item_id"):
             r = await client.post("/v1/events", data=json.dumps(BASE | {field: value}))
             assert r.status == 400 and "error" in await r.json(), (field, value[:20])
-        if value in ("", "\ud800"):
+        if not value or any("\ud800" <= c <= "\udfff" for c in value):
             continue   # no route matches an empty segment, and a lone surrogate has no percent-encoding
         for method, route in ID_ROUTES:
             path = route.format(quote(value, safe=""))
@@ -217,7 +217,7 @@ async def test_ids_outside_the_api_grammar_are_400(client, engine, pg):
     assert await pg.fetchval("SELECT count(*) FROM sources") == 0
 
 
-async def test_ids_in_the_api_grammar_are_accepted(client, store):
+async def test_any_storable_id_up_to_200_characters_is_accepted(client, store):
     for value in VALID_IDS:
         r = await client.post("/v1/events", json=BASE | {"user_id": value, "source_id": value, "item_id": value})
         assert r.status == 200, value

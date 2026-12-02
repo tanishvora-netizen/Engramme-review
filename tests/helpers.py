@@ -25,11 +25,9 @@ SUMMARY = "Project Atlas: ..."
 
 WIDE_ID = "".join(random.Random(38).choices([chr(c) for c in range(0x1D400, 0x1D800) if chr(c).isalnum()], k=200))
 VALID_IDS = ["u1", "gmail", "item-17", "basic-123456-ab12-u0", "-", "AZaz09", "u-\u00e9", "u\u4e2d", "u\u0661",
-             "x" * 200, WIDE_ID]
-INVALID_IDS = [
-    "", "u_1", "u.1", "u 1", "u\t1", "u1\n", "u\u00a0", "u/1", "u:1", "u@1", "u+1", "u%41", "u\U0001f600",
-    "u\x00", "\ud800", "x" * 201,
-]
+             "u_1", "u.1", "u 1", "u\t1", "u1\n", "u\u00a0", "u/1", "u:1", "u@1", "u+1", "u%41", "u?1", "u#1",
+             "u\U0001f600", "x" * 200, "\U0001f600" * 200, WIDE_ID]
+INVALID_IDS = ["", "u\x00", "\x00", "\ud800", "u\udfff", "x" * 201, "\U0001f600" * 201]
 
 
 def facts(*texts: str) -> list[Fact]:

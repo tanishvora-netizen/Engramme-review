@@ -63,11 +63,12 @@ class Event:
 
 
 def check_id(field: str, value: str) -> None:
-    """Raise ValueError unless `value` is an ID as API.md defines them: letters, digits and '-', at
-    most MAX_ID_LENGTH characters long. Unicode letters and digits count: API.md describes what the
-    harness sends, and a 400 is final to it, so this rejects only what is clearly not an ID."""
-    if not 0 < len(value) <= MAX_ID_LENGTH or not all(c.isalnum() or c == "-" for c in value):
-        raise ValueError(f"{field} must be 1 to {MAX_ID_LENGTH} letters, digits or '-'")
+    """Raise ValueError unless `value` is 1 to MAX_ID_LENGTH characters of text Postgres can store.
+    Any other character is allowed: the harness treats a 400 as final, so only an ID the service
+    cannot store or index is rejected."""
+    if not 0 < len(value) <= MAX_ID_LENGTH:
+        raise ValueError(f"{field} must be 1 to {MAX_ID_LENGTH} characters long")
+    check_storable(field, value)
 
 
 def check_storable(field: str, value: str) -> None:

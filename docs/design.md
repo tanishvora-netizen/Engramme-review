@@ -99,7 +99,7 @@ Two races serialize on the item row: an edit and a forget of one item at once, a
 
 ## What a 2xx promises
 
-A write handler commits its transaction, queues in memory the work the write left, and only then replies 200. After a crash, startup finds that work in the tables. Only a malformed request gets a 400, such as an ID that is not 1 to 200 characters long, or has a character other than `-` for which `str.isalnum()` is false. An unexpected error is a JSON 500, never a 4xx, because the harness treats a 4xx other than 429 as final.
+A write handler commits its transaction, queues in memory the work the write left, and only then replies 200. After a crash, startup finds that work in the tables. Only a malformed request gets a 400, such as an ID that is empty, longer than 200 characters, or holds a NUL or a lone surrogate, which Postgres text cannot store. An ID may hold any other character, and an unexpected error is a JSON 500, never a 4xx, because the harness treats a 4xx other than 429 as final.
 
 ## Write paths
 
