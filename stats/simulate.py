@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import statistics
 import time
 from fractions import Fraction
 
@@ -23,7 +24,7 @@ SPAN = HIGH - LOW
 DUPLICATE_AT = 200
 GPU_MS = 1000
 P = 0.95
-Z = 1.959963984540054
+Z = statistics.NormalDist().inv_cdf(0.975)
 SIZES = (100, 10_000)
 CHUNK_REQUESTS = 1_000_000
 
