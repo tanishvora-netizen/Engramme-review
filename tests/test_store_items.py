@@ -3,8 +3,8 @@ import asyncio
 from memkit.core import embed
 
 from app.db import ensure_schema
-from app.model import atomic_id
-from app.store import ExtractionCommit
+from app.model import PERMANENT, atomic_id
+from app.store import ExtractionCommit, Store
 from tests.helpers import A, B, C, D, ev, facts, key_of, seed, texts
 
 
@@ -130,6 +130,25 @@ async def test_pending_items_follow_arrival_order(store):
         await store.ingest(ev(k, 1, content=A))
     await store.commit_extraction(ks[1], 1, facts(A))
     assert await store.pending_items() == [ks[0], ks[2]]
+
+
+class RecordingPool:
+    def __init__(self, pool):
+        self.pool, self.queries = pool, []
+
+    async def fetch(self, sql, *args):
+        self.queries.append(sql)
+        return await self.pool.fetch(sql, *args)
+
+
+async def test_pending_items_query_can_use_the_partial_index(pg):
+    recording = RecordingPool(pg)
+    await Store(recording, PERMANENT).pending_items()
+    [sql] = recording.queries
+    async with pg.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL enable_seqscan = off")
+        plan = "\n".join(r[0] for r in await conn.fetch("EXPLAIN " + sql))
+    assert "items_pending" in plan, plan
 
 
 async def test_dirty_marks_bump_gen_and_keep_first_marked(store, pg):
