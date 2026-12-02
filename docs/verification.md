@@ -186,8 +186,8 @@ acknowledgement).
 | --- | --- | --- | --- |
 | Ingest, acknowledged events/s | 200 | **1,695/s** for the main 180,000 (10 s windows 1,610 to 1,769); 1,462/s for the 20,000 backfill | The app's single Python process: 89% to 100% of one core while ingesting |
 | Recall p95 (p99), whole run, 35,802 samples | 150 ms | **27.4 ms** (57.0 ms) | Each recall loads all of the user's ~380 memories (12.6 ms of SQL); the rest is queueing in the shared event loop |
-| Recall p95 (p99) while the 180,000 were sent | 150 ms | 20.6 ms (34.3 ms) | as above |
-| Live event recallable during the 20,000-item backfill, p95 of 20 | 5 s | **0.74 s** (p50 0.36 s, max 0.94 s) | One sidecar call, the 0.25 s polling step, and for the backfill's own user a 0.65 s recall |
+| Recall p95 (p99) while the 180,000 were sent | 150 ms | 20.6 ms (34.3 ms) | as above, but users were still small: extraction lags ingest |
+| Live event recallable during the 20,000-item backfill, p95 of 20 | 5 s | **0.74 s** (p50 0.36 s, max 0.94 s) | A free slot and one sidecar call (50 to 200 ms); the 0.25 s polling step quantizes it |
 | Converged after the main 180,000 events | 1,810 s | **1,536 s** (extraction drained at 1,515 s) | Sidecar slots: 148 completed calls/s, of which consolidation took about 30% at first and 13% to 19% later (24% overall) |
 | Converged after the backfill (20,020 events) | 210 s | **134 s** (drained at 133 s) | Sidecar slots, nearly all spent on extraction (137 items/s) |
 
@@ -217,7 +217,12 @@ with the harness's reference model and `compare_user`. User IDs are new on every
    memories, about one per item. (The harness's scenarios draw from at most 48 facts a user.)
 2. **Drain.** Wait until the sidecar has completed one extraction per acknowledged item (every
    item is a new version 1, so each is extracted exactly once). Then list every user's memories
-   and compare them with the reference model until all 500 match.
+   and compare them with the reference model until all 500 match. In this run that check
+   started only once extraction had drained, and re-checked only the users that still
+   differed, 8 at a time. The harness polls from the last acknowledgement and re-checks every
+   user on every pass, one at a time, so it keeps the service busier during the whole drain
+   (our 500-user check alone took Postgres to 1.9 cores). The 15% convergence margin below may
+   therefore be optimistic. The script now polls the way the harness does.
 3. **Backfill.** 20,000 upserts for one user's `gdrive`. One second in, 20 live events go out
    0.5 s apart to `gmail`, alternating the backfill's user and another user. Each is polled with
    recall every 0.25 s until its fact comes back. This is the harness's `backfill` scenario
@@ -239,8 +244,8 @@ queue is FIFO).
 - **Every write landed.** 200,020 events (the 20 probes included), all answered 200, no retries,
   no errors. The sidecar completed exactly 200,020 extractions, one per item.
 - **The end state is right.** All 500 users matched the reference model after the main drain,
-  and the backfill phase's two users after the backfill. Exact-fact recall found the fact in the top 5 for
-  200 of 200 users.
+  and the backfill phase's two users after the backfill. Exact-fact recall found the fact in the
+  top 5 for 200 of 200 users.
 - **Every read was real.** 35,802 recall samples at 20.0/s, no errors, none skipped. Each reply
   was parsed.
 - **The load generator was not the limit.** The sender used 36% of one core while the app
@@ -281,9 +286,15 @@ hold 373 to 384 memories.
 | Whole run | 35,802 | 15.0 ms | 27.4 ms | 57.0 ms | 593.9 ms |
 
 Recall shares the app's one event loop with ingest and the 20 extraction jobs, so its tail is
-queueing behind them. The backfill window is the slowest: 1,460 writes/s, plus the probe
-pollers' recalls of the backfill user, each about 0.7 s of SQL (below). We did not separate
-those two causes. The 594 ms maximum is most likely a sample that drew the backfill user.
+queueing behind them. During the main ingest users were still small: extraction lags ingest,
+and only about 10,600 of the 180,000 items had been extracted when the ingest ended. So that
+window measures recall on users with few memories. The backfill window is the only one with
+both full-size users and writes in flight (1,460/s). Its p95 of 68 ms, against 24.5 ms in the
+main drain, is unexplained: no measurement here isolates the cause. It is not the backfill
+user's own recall: during those 14 s almost none of its 20,000 items had been extracted, and
+its backer rows are written only at extraction, so its recall was still ordinary-sized. The
+594 ms maximum, in the backfill drain, is most likely a sample that drew the backfill user
+late in its drain, when its recall approached the 0.65 s measured below.
 
 **The backfill user's reads are slow.** That user ends with 20,370 items, 421 memories and
 summaries whose lineage lists up to 2,706 items. Its recall took 624 ms (p50 of 20) and listing
@@ -302,22 +313,29 @@ with pages times memories.
 
 A live event's queue holds one item, so the scheduler serves it within the next few calls: the
 cycle gives three turns in six to such queues, ahead of the backfill's queue. Then one sidecar
-call (50 to 200 ms), the commit, and the next poll (every 0.25 s). The 20 latencies fall in two
-groups: 10 between 0.32 and 0.40 s and 10 between 0.64 and 0.94 s. That fits the two users: a
-recall for the backfill user takes about 0.65 s by itself, so its probes cannot be seen sooner.
-(The script now records the latencies per user; this run predates that.) When the last probe
-was found, 19,416 backfill items were still waiting to be extracted.
+call (50 to 200 ms) and the commit. The poller recalls right after the acknowledgement and then
+every 0.25 s, and a recall took about 45 ms in this window (p50 of the sampled recalls). So the
+latencies are quantized by poll: 11 probes were found on the second poll (0.32 to 0.40 s), 8 on
+the third (0.65 to 0.74 s) and 1 on the fourth (0.94 s). Each probe's extraction had committed
+within roughly 0.3, 0.6 or 0.9 s of its acknowledgement. One sidecar call takes 50 to 200 ms;
+we did not measure where the rest went (waiting for a slot, a 503 and its retry, or the event
+loop, busy with 1,460 writes/s). The split is not by user: the probes alternate users 10 and
+10. When the backfill's sends finished, 13.7 s in and after the last probe was found, about
+19,400 of the acknowledged items were still waiting to be extracted. The script now also
+records the latencies per user and the backlog at the moment the last probe is found.
 
 ### Convergence: 1,536 s of a 1,810 s deadline, bound by sidecar slots and consolidation
 
 Extraction runs only through the sidecar: 20 calls in flight, each 50 to 200 ms (mean 125 ms).
 That caps it at 160 calls/s. The service completed 148 calls/s while it had work (median of
-60 s windows, 145 to 150), plus 2% failed calls (503) that also hold a slot for their full
-latency. By arithmetic, the remaining 6% is time a job holds its slot outside the call: reading
-the item, connecting, and committing the result.
+the 60 s windows; 145 to 150 in the main drain after its first two minutes, picked out by
+hand, while the script's printed range of 95.6 to 149.9 also counted ingest and partial
+windows; the script now prints the drain's own range), plus 2% failed calls (503) that also
+hold a slot for their full latency. By arithmetic, the remaining 6% is time a job holds its
+slot outside the call: reading the item, connecting, and committing the result.
 
-Consolidation shares those calls. The scheduler's cycle is live, live, live, bulk, bulk,
-consolidate, skipping empty lanes. At first every source held more than 32 queued items, so
+Consolidation shares those calls. In this run the scheduler's cycle was live, live, live, bulk,
+bulk, consolidate, skipping empty lanes. At first every source held more than 32 queued items, so
 every queue was in the bulk lane and consolidation got one turn in three: extraction ran at 100
 to 107 items/s for the first 15 minutes. As queues shrank below 32 they moved to the live lane,
 consolidation's share fell toward one in six, and extraction rose to 120 to 129 items/s. Over the
@@ -331,8 +349,9 @@ The margin is 274 s, 15%. If all 200,000 items came in one batch at this ingest 
 would finish about 1,680 s after the last acknowledgement, against 2,010 s: about the same 15%
 (an estimate, not measured). If consolidation kept exactly one turn in six while items wait,
 extraction would run at about 123 items/s (5/6 of 148) and the main drain would take about
-1,350 s instead of 1,515 s (also an estimate). That is a scheduler design change, so it is not
-made here.
+1,350 s instead of 1,515 s (also an estimate). The scheduler now does this: an empty extraction
+turn goes to the other extraction lane before consolidation, so summaries get at most one call
+in six while any item waits. The numbers in this section were measured before that change.
 
 After the backfill: 20,020 events converged in 134 s against 210 s. Extraction ran at about 137
 items/s there, because consolidation had almost nothing to do: one user's 10 topics, each

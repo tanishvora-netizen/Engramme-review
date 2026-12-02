@@ -52,7 +52,6 @@ from harness_lib.workload import PROJECTS, SOURCES, Event, Workload
 WINDOW_S = 10.0  # ack-rate window
 WRITE_DEADLINE_S = 180.0  # the harness's: a write not acknowledged by then is an error
 PROBE_TIMEOUT_S = 60.0  # the harness's poller gives up after this
-CHECK_CONCURRENCY = 8  # parallel list calls while checking convergence
 JSON_HEADERS = {"Content-Type": "application/json"}
 ItemKey = tuple[str, str, str]
 
@@ -286,31 +285,27 @@ class LoadTest:
 
     async def check_user(self, session: aiohttp.ClientSession, user: str) -> list[str]:
         try:
-            memories, _ = await self.list_all(session, user)
+            memories, _ = await self.list_all(session, user, limit=500)  # the harness's page size
         except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError) as exc:
             return [f"{user}: {exc!r}"]
         return compare_user(user, self.expected_state(user), memories)
 
-    async def wait_converged(self, session: aiohttp.ClientSession, users: list[str], since: float, deadline_s: float):
-        """(converged, seconds from `since`, problems). Re-checks only the users that failed:
-        no writes are in flight, so a user that matched stays matched."""
-        sem = asyncio.Semaphore(CHECK_CONCURRENCY)
-
-        async def check(user: str) -> list[str]:
-            async with sem:
-                return await self.check_user(session, user)
-
-        remaining = list(users)
+    async def wait_converged(
+        self, session: aiohttp.ClientSession, users: list[str], since: float, deadline_s: float
+    ) -> tuple[bool, float, list[str]]:
+        """(converged, seconds from `since`, problems), polled as the harness's
+        wait_for_convergence does: every user on every pass, one list call at a time, then a
+        pause of up to 1 s, from the last acknowledgement until a pass finds no problem."""
         while True:
-            results = await asyncio.gather(*(check(u) for u in remaining))
-            problems = [p for r in results for p in r]
-            remaining = [u for u, r in zip(remaining, results) if r]
+            problems: list[str] = []
+            for user in users:
+                problems.extend(await self.check_user(session, user))
             elapsed = time.monotonic() - since
-            if not remaining:
+            if not problems:
                 return True, elapsed, []
             if elapsed >= deadline_s:
                 return False, elapsed, problems[:20]
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(min(1.0, max(0.0, deadline_s - elapsed)))
 
     # -- recall --
 
@@ -328,18 +323,60 @@ class LoadTest:
 
     # -- phases --
 
-    async def drain_and_converge(self, session, label: str, users: list[str], sent_end: float, n_events: int) -> dict:
+    async def drain_and_converge(
+        self, session, label: str, users: list[str], phase_start: float, sent_end: float, n_events: int
+    ) -> dict:
+        """Poll convergence from the last ack (`sent_end`) as the harness does, and meanwhile
+        time when the sidecar has extracted every acknowledged item."""
         deadline = convergence_deadline(n_events)
         target = sum(len(v) for v in self.items.values())
-        drained = await self.wait_extracted(target, sent_end, limit_s=max(2 * deadline, 120.0))
+        drained_task = asyncio.create_task(self.wait_extracted(target, sent_end, limit_s=max(2 * deadline, 120.0)))
+        ok, converged_s, problems = await self.wait_converged(session, users, sent_end, deadline)
+        drained = await drained_task
         print(f"[{label}] extraction drained {drained:.1f} s after the last ack" if drained is not None
               else f"[{label}] extraction did NOT drain", flush=True)
-        ok, converged_s, problems = await self.wait_converged(session, users, sent_end, deadline)
         print(f"[{label}] converged: {ok} after {converged_s:.1f} s (deadline {deadline:.0f} s)", flush=True)
         for p in problems[:5]:
             print(f"    {p}")
-        return {"drained_s": drained, "converged": ok, "converged_s": converged_s,
-                "deadline_s": deadline, "problems": problems}
+        out = {"drained_s": drained, "converged": ok, "converged_s": converged_s,
+               "deadline_s": deadline, "problems": problems}
+        out["sidecar"] = self.phase_sidecar(label, phase_start, sent_end, sent_end + (drained or converged_s),
+                                            sent_end + converged_s)
+        return out
+
+    def stats_at(self, t: float) -> dict:
+        """The last sidecar stats sample taken at or before `t` (the first one if none was)."""
+        before = [s for at, s in self.stats if at <= t]
+        return before[-1] if before else self.stats[0][1]
+
+    def phase_sidecar(self, label: str, start: float, drain_start: float, drain_end: float, end: float) -> dict:
+        """Sidecar work from `start` to `end` (convergence), and the completed calls/s in each
+        full 60 s window of the drain (`drain_start` to `drain_end`, extraction busy)."""
+        a, b = self.stats_at(start), self.stats_at(end)
+        extractions = b["extract_completed"] - a["extract_completed"]
+        rebuilds = b["consolidate_completed"] - a["consolidate_completed"]
+        windows = []
+        samples = [(t, s) for t, s in self.stats if drain_start <= t <= drain_end]
+        if samples:
+            t0, s0 = samples[0]
+            for t, s in samples:
+                if t - t0 >= 60:
+                    ext = s["extract_completed"] - s0["extract_completed"]
+                    cons = s["consolidate_completed"] - s0["consolidate_completed"]
+                    windows.append({"calls_per_s": (ext + cons) / (t - t0), "extract_per_s": ext / (t - t0)})
+                    t0, s0 = t, s
+        share = rebuilds / (extractions + rebuilds) if extractions + rebuilds else math.nan
+        line = (f"[{label}] sidecar, first send to converged: {extractions} extractions, {rebuilds} consolidations "
+                f"({100 * share:.1f}% of completed calls)")
+        if windows:
+            calls = sorted(w["calls_per_s"] for w in windows)
+            ext = sorted(w["extract_per_s"] for w in windows)
+            line += (f"; drain, per full 60 s window: completed calls/s median {statistics.median(calls):.1f} "
+                     f"[{calls[0]:.1f}..{calls[-1]:.1f}], extractions/s median {statistics.median(ext):.1f} "
+                     f"[{ext[0]:.1f}..{ext[-1]:.1f}]")
+        print(line, flush=True)
+        return {"extractions": extractions, "consolidations": rebuilds, "consolidation_share": share,
+                "drain_windows": windows}
 
     async def run(self) -> dict:
         args = self.args
@@ -368,6 +405,7 @@ class LoadTest:
             sampler = ctx.Process(target=recall_sampler,
                                   args=(self.base_url, args.recall_rate, queries, stop, child_conn), daemon=True)
             sampler.start()
+            child_conn.close()  # the child holds its own copy; now recv() sees EOF if the child dies
 
             # 1. main ingest
             cpu0, t0 = time.process_time(), time.monotonic()
@@ -380,7 +418,7 @@ class LoadTest:
                                                    cpu_s=time.process_time() - cpu0)
 
             # 2. drain
-            self.out["main"].update(await self.drain_and_converge(rsession, "main", self.users, t1, len(acked)))
+            self.out["main"].update(await self.drain_and_converge(rsession, "main", self.users, t0, t1, len(acked)))
             t2 = time.monotonic()
             self.phases.append(("main drain", t1, t2))
 
@@ -388,7 +426,11 @@ class LoadTest:
             if backfill:
                 self.out["backfill"] = await self.backfill_phase(writer, rsession, backfill, heavy, other)
             stop.set()
-            child = parent_conn.recv()
+            try:
+                child = parent_conn.recv()
+            except EOFError:
+                sampler.join()
+                raise SystemExit(f"the recall sampler process died (exit code {sampler.exitcode})") from None
             sampler.join()
 
             # 4. checks at full scale
@@ -439,6 +481,8 @@ class LoadTest:
         by_user: dict[str, list[float]] = {heavy: [], other: []}
         polls: list[asyncio.Task] = []
         probe_events: list[Event] = []
+        found: list[tuple[float, int]] = []  # (when, items acknowledged but not yet extracted)
+        probes_sent = t0
 
         async def poll(user: str, fact: str, acked_at: float) -> None:
             while time.monotonic() - acked_at < PROBE_TIMEOUT_S:
@@ -449,6 +493,12 @@ class LoadTest:
                 if any(fact in facts_in_text(str(m.get("text", ""))) for m in results):
                     latencies.append(time.monotonic() - acked_at)
                     by_user[user].append(latencies[-1])
+                    acked_so_far = len(writer.acks)
+                    try:
+                        _, stats = await self.http_json(rsession, "GET", self.sidecar_url + "/admin/stats")
+                        found.append((time.monotonic(), acked_so_far - stats["extract_completed"]))
+                    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError):
+                        pass  # only the count is lost, not the latency
                     return
                 await asyncio.sleep(0.25)
             latencies.append(PROBE_TIMEOUT_S)
@@ -461,8 +511,8 @@ class LoadTest:
             if await writer.send(event):
                 probe_events.append(event)
                 polls.append(asyncio.create_task(poll(user, fact, time.monotonic())))
+            probes_sent = time.monotonic()  # the last probe's acknowledgement
             await asyncio.sleep(0.5)
-        probes_sent = time.monotonic()
         acked = await sender
         await asyncio.gather(*polls)
         t1 = time.monotonic()
@@ -477,14 +527,15 @@ class LoadTest:
         summary["live_latencies_by_user_s"] = {"backfill user": sorted(by_user[heavy]),
                                                "other user": sorted(by_user[other])}
         summary["live_p50_s"], summary["live_p95_s"] = pct(latencies, 50), pct(latencies, 95)
-        extracted = self.latest("extract_completed")
+        last_found = max(found, default=(math.nan, -1))
+        summary["unextracted_when_last_probe_found"] = last_found[1]
         print(f"[backfill] live probes: {len(latencies)} recallable after p50 {summary['live_p50_s']:.2f} s, "
               f"p95 {summary['live_p95_s']:.2f} s, max {max(latencies):.2f} s; the last probe went out "
               f"{probes_sent - t0:.1f} s into the backfill, whose sends took {sent_at[0] - t0:.1f} s; "
-              f"{sum(len(v) for v in self.items.values()) - extracted} items still to extract when the last "
-              f"probe was found", flush=True)
+              f"when the last probe was found ({last_found[0] - t0:.1f} s in), {last_found[1]} acknowledged "
+              f"items were not yet extracted", flush=True)
         last_write = max(sent_at[0], probes_sent)  # drain and convergence count from the last ack
-        summary.update(await self.drain_and_converge(rsession, "backfill", [heavy, other], last_write,
+        summary.update(await self.drain_and_converge(rsession, "backfill", [heavy, other], t0, last_write,
                                                      len(acked) + len(probe_events)))
         self.phases.append(("backfill drain", t1, time.monotonic()))
         return summary
@@ -528,7 +579,8 @@ class LoadTest:
                        "limit50_page_p50_ms": 1000 * pct(paged_page, 50),
                        "limit50_total_p50_ms": 1000 * pct(paged_total, 50)}
         print(f"[checks] memories per user ({len(sizes)} users): min {min(sizes)}, "
-              f"median {statistics.median(sizes)}, max {max(sizes)}; list limit=500: p50 {ms(pct(one_page, 50))}; limit=50: "
+              f"median {statistics.median(sizes)}, max {max(sizes)}; "
+              f"list limit=500: p50 {ms(pct(one_page, 50))}; limit=50: "
               f"{statistics.median(n_pages)} pages, {ms(pct(paged_page, 50))} per page, "
               f"{ms(pct(paged_total, 50))} for all")
 
@@ -575,29 +627,9 @@ class LoadTest:
         return out
 
     def sidecar_summary(self) -> dict:
-        if not self.stats:
-            return {}
-        final = self.stats[-1][1]
-        # Completed calls per second in 60 s windows, while extraction was still busy.
-        rates = []
-        start_t, start_s = self.stats[0]
-        for t, s in self.stats:
-            if t - start_t >= 60:
-                done = (s["extract_completed"] + s["consolidate_completed"]
-                        - start_s["extract_completed"] - start_s["consolidate_completed"])
-                ext = s["extract_completed"] - start_s["extract_completed"]
-                rates.append({"t": round(start_t - self.stats[0][0]), "calls_per_s": done / (t - start_t),
-                              "extract_per_s": ext / (t - start_t)})
-                start_t, start_s = t, s
-        busy = [r for r in rates if r["extract_per_s"] > 1]
-        print(f"[sidecar] {final}")
-        if busy:
-            calls = sorted(r["calls_per_s"] for r in busy)
-            ext = sorted(r["extract_per_s"] for r in busy)
-            print(f"[sidecar] while extracting, per 60 s window: completed calls/s "
-                  f"median {statistics.median(calls):.1f} "
-                  f"[{calls[0]:.1f}..{calls[-1]:.1f}], extractions/s median {statistics.median(ext):.1f}")
-        return {"final": final, "windows": rates}
+        final = self.stats[-1][1] if self.stats else {}
+        print(f"[sidecar] totals since the reset: {final}")
+        return {"final": final}
 
 
 def main() -> int:
@@ -629,10 +661,14 @@ def verdict(results: dict) -> bool:
     main, backfill = results["main"], results.get("backfill")
     sends = [main] + ([backfill] if backfill else [])
     ack_rate = sum(p["events"] for p in sends) / sum(p["seconds"] for p in sends)
-    recall_p95 = results["recall_sampler"]["phases"]["whole run"]["p95_ms"]
-    checks = [
-        (f"ingest {ack_rate:.0f} events/s acknowledged (floor 200)", ack_rate >= 200),
-        (f"recall p95 {recall_p95:.1f} ms over the whole run (floor 150 ms)", recall_p95 < 150),
+    checks = [(f"ingest {ack_rate:.0f} events/s acknowledged (floor 200)", ack_rate >= 200)]
+    # The whole run is mostly drain, so each window with writes in flight is gated on its own too.
+    phases = results["recall_sampler"]["phases"]
+    for name in ("whole run", "main ingest", "backfill"):
+        if name in phases:
+            p95 = phases[name]["p95_ms"]
+            checks.append((f"recall p95 {p95:.1f} ms, {name} (floor 150 ms)", p95 < 150))
+    checks += [
         (f"no write errors ({results['writes']['n_errors']})", not results["writes"]["n_errors"]),
         (f"recall errors {results['recall_sampler']['errors']}", not results["recall_sampler"]["errors"]),
         (f"main ingest converged after {main['converged_s']:.0f} s (deadline {main['deadline_s']:.0f} s)",

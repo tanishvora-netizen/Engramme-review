@@ -26,8 +26,11 @@ async def test_extract_and_consolidate(sidecar_url):
 
 async def test_calls_do_not_wait_for_a_delayed_ack(sidecar_url):
     """The kit's sidecar (http.server) writes a reply's headers and body in two sends, with Nagle
-    on. On a reused connection the client delays its ACK of the headers (up to 40 ms on Linux),
-    and the body waits for that ACK. With a zero-latency sidecar a call must take far less."""
+    on. On a reused connection the client delays its ACK of the headers (40 ms on Linux), and the
+    body waits for that ACK. With a zero-latency sidecar a call must take far less.
+
+    This guards the regression only on Linux, whose delayed ACK causes the stall (the app runs
+    on Linux in Docker). Where the delayed ACK is shorter or absent, it passes either way."""
     await admin_config(sidecar_url, latency_min_ms=0, latency_max_ms=0, failure_rate=0.0)
     c = SidecarClient(sidecar_url)
     took = []
