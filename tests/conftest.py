@@ -1,5 +1,10 @@
 import os
 import secrets
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
 
 import asyncpg
 import pytest
@@ -7,6 +12,8 @@ import pytest
 from app.db import create_pool, ensure_schema
 from app.model import PERMANENT, RESTORES
 from app.store import Store
+from memkit.sidecar import DEFAULT_CONFIG
+from tests.helpers import admin_config
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "postgres://postgres:test@localhost:5433/postgres")
 
@@ -37,3 +44,40 @@ def store(pg):
 @pytest.fixture
 def restoring_store(pg):
     return Store(pg, RESTORES)
+
+
+@pytest.fixture(scope="session")
+def _sidecar_process():
+    """One `python -m memkit.sidecar` subprocess for the whole session, on a free port."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    url = f"http://127.0.0.1:{port}"
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "memkit.sidecar"],
+        env={**os.environ, "MEMKIT_PORT": str(port)},
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                with urllib.request.urlopen(f"{url}/v1/health", timeout=1) as r:
+                    if r.status == 200:
+                        break
+            except OSError:
+                pass
+            if proc.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError("memkit sidecar did not become healthy")
+            time.sleep(0.05)
+        yield url
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+@pytest.fixture
+async def sidecar_url(_sidecar_process):
+    """The session sidecar's URL, with config reset to the defaults before the test."""
+    await admin_config(_sidecar_process, **DEFAULT_CONFIG)
+    return _sidecar_process

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import aiohttp
 from memkit import core
 
 from app.model import Event, Fact, ItemKey, Memory
@@ -58,3 +59,19 @@ def texts(memories: list[Memory]) -> set[str]:
 
 def summaries(memories: list[Memory]) -> list[Memory]:
     return [m for m in memories if m.kind == "summary"]
+
+
+async def admin_config(url: str, **changes) -> dict:
+    """POST /admin/config on the test sidecar. Tests only: the app never calls /admin/*."""
+    async with aiohttp.ClientSession() as s:
+        async with s.post(f"{url}/admin/config", json=changes) as r:
+            assert r.status == 200, await r.text()
+            return await r.json()
+
+
+async def admin_stats(url: str) -> dict:
+    """GET /admin/stats on the test sidecar."""
+    async with aiohttp.ClientSession() as s:
+        async with s.get(f"{url}/admin/stats") as r:
+            assert r.status == 200, await r.text()
+            return await r.json()
