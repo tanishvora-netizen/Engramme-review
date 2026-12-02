@@ -16,11 +16,11 @@ wide ingest, and calibration runs. On the submitted code:
   recall p95 was 53.0 ms against 150 ms. During a 20,000-item backfill, a live event became
   recallable in 0.98 s at p95, against 5 s. The service converged 1,529 s after the main ingest,
   against a deadline of 1,810 s.
-- During a wide ingest, spread over every user and source, live events can miss the 5 s target.
-  At 200 events/s, a lone event sent 20 to 30 s in waited 9.4 to 10.7 s, and one sent 60 s in
-  waited 0.26 s. At 1,370 events/s, 12 of 20 probes sent the way the harness sends them were not
-  recallable within 60 s. [Live events during a wide ingest](#live-events-during-a-wide-ingest)
-  has the runs.
+- During a wide ingest, spread over every user and source, live events can miss the 5 s target. At
+  200 events/s, a lone event sent 20 to 30 s in waited 9.4 to 10.7 s, and lone events sent from 60 s
+  in waited 0.26 s. At 1,370 events/s, 12 of 20 probes sent the way the harness sends them were not
+  recallable within 60 s. [Live events during a wide ingest](#live-events-during-a-wide-ingest) has
+  the runs.
 - The 60 s load test got one 429 from the sidecar in about 124,000 calls, and the full load test
   got four in about 240,000. The service retried each. It keeps at most 20 calls in flight, and
   no harness run and no load test under the previous lane rule got a 429. [The 60 s load test on
@@ -63,9 +63,10 @@ Every scenario passed. Each table has one row per scenario:
 
 - Duration is how long the scenario ran, and Events counts the events the harness had
   acknowledged.
-- Converged is how long the service took to match the reference model after the scenario's last
-  step. `edit` reports its first versions and then its edits. `delete` reports its ingest, its
-  deletes and disconnects, and its reconnect and backfill.
+- Converged is how long the service took to match the reference model after each step the
+  harness checks, which for most scenarios is the last one. `edit` reports its first versions and
+  then its edits. `delete` reports its ingest, its deletes and disconnects, and its reconnect and
+  backfill.
 - Other is the scenario's own measure. For `backfill` it is the p95 time for a live event to
   become recallable.
 - Extract and Consolidate count completed sidecar calls. The 503 column counts the sidecar's

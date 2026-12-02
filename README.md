@@ -105,7 +105,7 @@ An upstream delete or a user delete applies the same diff against an empty set, 
 
 The tombstone is the item row's `forgotten_version`. It never expires, because an expired tombstone would let a later replay bring a forgotten item back, and a tombstone is one small row. I set `redelete_policy` to `permanent`, so an item the user deleted never comes back, even when a newer version arrives. The user's explicit delete outranks an upstream edit. Otherwise a routine edit at the source would bring back what the user removed.
 
-A connect sets the source's flag back and marks its topics dirty, so its atomics return at once. The backfill that follows replays existing versions, which the version check ignores, and the tombstone keeps a forgotten item out.
+A disconnect keeps the source's items and atomics. A connect sets the source's flag back and marks its topics dirty, so its atomics return at once. The backfill that follows replays existing versions, which the version check ignores, and the tombstone keeps a forgotten item out.
 
 ### Concurrency
 
@@ -113,19 +113,19 @@ Memory changes take an advisory lock per user, because atomics are shared betwee
 
 ### Scheduling under the rate limit
 
-A dispatcher hands out 20 slots, so at most 20 sidecar calls are in flight. Work waits in three lanes. `live` holds each user and source queue from when it becomes non-empty until its first turn. A queue that still holds items after that turn waits in `bulk` until it empties. `consolidate` holds each user's ready dirty topics. Free slots follow the cycle `live`, `live`, `live`, `bulk`, `bulk`, `consolidate`, and a turn whose lane has nothing ready goes to another lane. While items wait, `live` gets at least three calls in six when it has work, and `bulk` at least two. `consolidate` gets at most one, and at least one whenever a topic is ready. I rejected one FIFO queue, which puts live events behind a backfill, and strict priority for live events, which can starve the backfill.
+A dispatcher hands out 20 slots, so at most 20 sidecar calls are in flight. Work waits in three lanes. `live` holds each user and source queue from when it becomes non-empty until its first turn. A queue that still holds items after that turn waits in `bulk` until it empties. `consolidate` holds each user's ready dirty topics. Free slots follow the cycle `live`, `live`, `live`, `bulk`, `bulk`, `consolidate`, and a turn whose lane has nothing ready goes to another lane, extraction lanes first. While items wait, `live` gets at least three calls in six when it has work, and `bulk` at least two. `consolidate` gets at most one, and at least one whenever a topic is ready. I rejected one FIFO queue, which puts live events behind a backfill, and strict priority for live events, which can starve the backfill.
 
 A live event that starts a queue waits one turn for each queue that started before it and has not had its turn yet. A backlog in `bulk` does not add to that wait. A minute into a wide ingest at 200 events/s, a lone live event became recallable in 0.26 s. My earlier rule kept every queue of 32 items or fewer in `live`, so about 1,400 queues sat there, and a lone live event took 11.4 s at p95. Beside the harness's concentrated backfill, live events took 0.32 s at p95. Two cases are still slow, as [Known limitations](#known-limitations) describes.
 
 A dirty topic is ready for a rebuild after 0.5 s without a change, or 5 s after its first change, so a burst into one topic costs a rebuild every few seconds, not one per item.
-
-Each sidecar call opens a new TCP connection. On a reused one, the kit's sidecar, with Nagle's algorithm on, made every reply wait for a delayed ACK, as [docs/verification.md](docs/verification.md#h1-why-a-sidecar-call-took-166-ms) measures. The cost is many sockets in `TIME_WAIT` on the sidecar's side under load.
 
 ### Retries and stale results
 
 A 429, a 5xx, a connection error, a timeout, a malformed reply, or an unexpected error in the job is retried without a cap, because a cap would strand work after a long sidecar outage. A retry frees its slot, backs off with jitter, and goes to the front of its queue. Any other status is logged and the job is dropped.
 
 A queued job holds a key, never a version. It reads the newest input when it starts, and its commit takes the user's lock and checks that input again. If the input changed, the job discards the result and runs again. The calls are deterministic, so an unchanged input means a correct result, and this one check covers edits, deletes, and retries without cancelling any running call.
+
+Each sidecar call opens a new TCP connection. The kit's sidecar writes each reply's headers and body in two sends with Nagle's algorithm on, so on a reused connection every reply waited for a delayed ACK. [docs/verification.md](docs/verification.md#h1-why-a-sidecar-call-took-166-ms) has the measurements. The cost is many sockets in `TIME_WAIT` on the sidecar's side under load.
 
 ### Crash recovery
 
@@ -141,17 +141,18 @@ At 100 times the floor, the service holds 20 million items. At about 160 calls/s
 ## Known limitations
 
 - One process does all the work. Ingest, reads, and the background jobs share one event loop on one core, so heavy ingest slows extraction, and reads queue behind both.
-- A backlog drains only as fast as the sidecar's 20 slots allow. [docs/verification.md](docs/verification.md) has the measured drain rate and the margin to the harness's convergence deadline at the floor's load.
+- A backlog drains only as fast as the sidecar's 20 slots allow. A job also holds its slot while it reads its input and commits, so some slot time goes to Postgres instead of the sidecar. [docs/verification.md](docs/verification.md) has the measured drain rate and the margin to the harness's convergence deadline at the floor's load.
 - Consolidation repeats work during a long drain, because each extraction marks its topics dirty again. The scheduler limits the waste to one call in six while items wait.
 - Reads slow down as a user's item count grows, because each summary's lineage rescans the user's backer rows. The floor has about 400 items per user, and a user with tens of thousands gets recall and list times above the 150 ms budget.
 - `GET /memories` loads every visible memory of the user for each page, so its cost grows with pages times memories. Recall scores every visible memory in Python, which is fine at hundreds of memories but not at 100 times as many.
 - When an atomic loses its last backer, any summary built from it is deleted. The topic has no summary until the debounce ends and one `consolidate` call rebuilds it.
-- Early in a wide ingest, a live event can take more than 5 s to become recallable. Nearly every event then starts a queue, so queues join `live` faster than its three turns in six serve them. At 200 events/s across 500 users and 3 sources, lone live events sent 20 to 30 s in waited 9.4 to 10.7 s. Three waited 14.7 to 18.5 s, probably because a failed call sent each back to the end of `live`.
+- Early in a wide ingest, a live event can take more than 5 s to become recallable. Nearly every event then starts a queue, so queues join `live` faster than its three turns in six serve them. At 200 events/s across 500 users and 3 sources, lone live events sent 20 to 30 s in waited 9.4 to 10.7 s. Three waited 14.7 to 18.5 s, probably because a failed call sent each back to the end of `live`. My earlier rule did better this early. Under it, lone events sent from 1 s in waited 4.3 s at p95.
 - Live events that pile up in one queue wait in `bulk`, one per round, and during a wide ingest a round spans every backlogged queue. The harness's `backfill` probes, one per second to each of two users, pile up once one waits longer than a second. At 200 events/s they took 4.8 s at p95, just under the 5 s target. At an unpaced 1,370 events/s, a round of `bulk` took about 15 s, and 12 of 20 probes were not recallable within 60 s. [docs/design.md](docs/design.md#how-long-a-live-event-waits) explains both slow cases.
 - A new event for a source in the middle of a backfill waits behind that source's backlog, because each user and source has one FIFO queue.
 - A disconnected source still uses sidecar slots. Its events are extracted so that a reconnect is instant, though no read can see the results meanwhile.
 - An unexpected error in a job, such as a code bug, is retried forever with backoff, so that job never ends. After 8 such failures the job logs one warning. Separately, the engine warns once after 8 failed sidecar calls in a row across all jobs, and once when the sidecar answers again.
-- The numbers in [docs/verification.md](docs/verification.md) come from a single machine, with the load generator on the same host. The public `crash` scenario is small, so its restarts find little pending work. `scripts/crash_stress.py` adds a heavier test that kills the app while many items are pending.
+- The numbers in [docs/verification.md](docs/verification.md) come from a single machine, with the load generator on the same host.
+- The public `crash` scenario is small, so its restarts find little pending work. `scripts/crash_stress.py` adds a heavier test that kills the app while many items are pending.
 
 ## Part 2: statistics
 
