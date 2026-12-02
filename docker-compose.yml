@@ -15,8 +15,8 @@ services:
     image: postgres:16
     environment:
       POSTGRES_PASSWORD: takehome
-      # Byte-order comparison keeps ID lookups fast for every script. initdb applies it only
-      # when it creates the volume.
+      # Byte-order comparison keeps lookups fast for IDs in any writing system. initdb applies it
+      # only when it creates the volume.
       POSTGRES_INITDB_ARGS: "--encoding=UTF8 --lc-collate=C --lc-ctype=C.UTF-8"
     volumes:
       - db-data:/var/lib/postgresql/data
@@ -38,7 +38,7 @@ services:
       DATABASE_URL: postgres://postgres:takehome@db:5432/postgres
       MEMKIT_URL: http://memkit:7070
     volumes:
-      - ./takehome.json:/srv/takehome.json:ro
+      - ./takehome.json:/srv/takehome.json:ro,z
     depends_on:
       db:
         condition: service_healthy

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Start a throwaway Postgres 16 for the tests on localhost:5433 (password "test").
-# It uses the same collation as docker-compose.yml. Byte-order comparison keeps ID lookups fast
-# for every script.
+# It uses the same collation as docker-compose.yml. Byte-order comparison keeps lookups fast for
+# IDs in any writing system.
 set -euo pipefail
 name=engramme-test-db
 if ! docker info >/dev/null 2>&1; then
@@ -14,6 +14,11 @@ if ! docker ps --format '{{.Names}}' | grep -qx "$name"; then
 fi
 for _ in $(seq 1 120); do
   if docker exec "$name" pg_isready -U postgres -h localhost >/dev/null 2>&1; then
+    collation=$(docker exec "$name" psql -U postgres -Atc "SELECT datcollate FROM pg_database WHERE datname = 'postgres'")
+    if [ "$collation" != C ]; then
+      echo "test-db.sh: warning: $name collates text as $collation, not C." \
+        "Recreate it with: docker rm -f $name && scripts/test-db.sh" >&2
+    fi
     echo "$name ready on localhost:5433"
     exit 0
   fi
