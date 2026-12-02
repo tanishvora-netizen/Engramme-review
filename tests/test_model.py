@@ -24,11 +24,16 @@ def test_parse_valid_upsert_and_delete():
 
 
 @pytest.mark.parametrize("patch", [{"version": 0}, {"version": -1}, {"version": "3"}, {"version": True},
-    {"version": 1.5}, {"kind": "patch"}, {"content": None}, {"user_id": 7}, {"item_id": ""}])
+    {"version": 1.5}, {"version": 2**63}, {"kind": "patch"}, {"content": None}, {"user_id": 7}, {"item_id": ""}])
 def test_parse_rejects(patch):
     body = {"user_id": "u1", "source_id": "s", "item_id": "i", "version": 1, "kind": "upsert", "content": "x"} | patch
     with pytest.raises(ValueError):
         Event.parse(body)
+
+
+def test_parse_accepts_the_largest_bigint_version():   # R6: versions are stored as BIGINT
+    body = {"user_id": "u1", "source_id": "s", "item_id": "i", "version": 2**63 - 1, "kind": "upsert", "content": "x"}
+    assert Event.parse(body).version == 2**63 - 1
 
 
 @pytest.mark.parametrize("current,version,policy,expected", [

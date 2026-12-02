@@ -15,6 +15,7 @@ RESTORES = "newer_version_restores"
 MIN_FACTS = 3  # a topic gets a summary only with at least this many visible atomics
 
 EVENT_KINDS = ("upsert", "delete")
+MAX_VERSION = 2**63 - 1  # the largest Postgres BIGINT
 
 
 @dataclass(frozen=True)
@@ -42,9 +43,9 @@ class Event:
                 raise ValueError(f"{field} must be a non-empty string")
             ids.append(value)
         version = body.get("version")
-        # bool is a subclass of int, so check the exact type.
-        if type(version) is not int or version <= 0:
-            raise ValueError("version must be a positive integer")
+        # bool is a subclass of int, so check the exact type. Versions are stored as BIGINT.
+        if type(version) is not int or not 0 < version <= MAX_VERSION:
+            raise ValueError(f"version must be an integer from 1 to {MAX_VERSION}")
         kind = body.get("kind")
         if kind not in EVENT_KINDS:
             raise ValueError("kind must be 'upsert' or 'delete'")
