@@ -23,7 +23,6 @@ from tests.helpers import TEST_DATABASE_URL, admin_config, running
 
 @pytest.fixture
 async def pg():
-    """A pool on a fresh schema t_<hex>, dropped after the test. Start the DB with scripts/test-db.sh."""
     schema = "t_" + secrets.token_hex(8)
     admin = await asyncpg.connect(TEST_DATABASE_URL)
     await admin.execute(f"CREATE SCHEMA {schema}")
@@ -51,7 +50,6 @@ def restoring_store(pg):
 
 @pytest.fixture(scope="session")
 def _sidecar_process():
-    """One `python -m memkit.sidecar` subprocess for the whole session, on a free port."""
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -85,14 +83,12 @@ def _sidecar_process():
 
 @pytest.fixture
 async def sidecar_url(_sidecar_process):
-    """The session sidecar's URL, with config reset to the defaults before the test."""
     await admin_config(_sidecar_process, **DEFAULT_CONFIG)
     return _sidecar_process
 
 
 @pytest.fixture
 async def engine(store, sidecar_url):
-    """An Engine on the test store and sidecar, its dispatcher running as a task until teardown."""
     sidecar = SidecarClient(sidecar_url)
     try:
         async with running(Engine(store, sidecar, Scheduler())) as engine:
@@ -103,13 +99,11 @@ async def engine(store, sidecar_url):
 
 @pytest.fixture
 async def client(store, engine):
-    """An HTTP test client on the API, wired to the test store and the running engine, ready for traffic."""
     async with TestClient(TestServer(build_app(AppState(store, engine, ready=True)))) as c:
         yield c
 
 
 @pytest.fixture
 async def unready_client():
-    """An HTTP test client on the API as it is before startup finishes: no store, no engine, not ready."""
     async with TestClient(TestServer(build_app(AppState()))) as c:
         yield c

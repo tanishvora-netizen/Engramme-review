@@ -62,7 +62,7 @@ async def test_recall_ranks_by_cosine_then_id(client, store):
     assert {m["kind"] for m in memories} == {"atomic", "summary"}
 
 
-async def test_malformed_events_are_400(client, engine, pg):   # Review Focus 1, R11
+async def test_malformed_events_are_400(client, engine, pg):
     no_content = {k: v for k, v in BASE.items() if k != "content"}
     bodies = [json.dumps(BASE | patch) for patch in [
         {"version": "3"}, {"version": True}, {"version": 1.5}, {"version": 0}, {"version": 2**63},
@@ -79,19 +79,19 @@ async def test_malformed_events_are_400(client, engine, pg):   # Review Focus 1,
     assert await pg.fetchval("SELECT count(*) FROM sources") == 0
 
 
-async def test_recall_with_tokenless_query_and_bad_k(client, store):   # Review Focus 2
+async def test_recall_with_tokenless_query_and_bad_k(client, store):
     await seed(store, ITEM, A, B)
     for q in ["!!!", ""]:
         r = await client.get("/v1/users/u1/recall", params={"q": q})
         assert r.status == 200
         memories = (await r.json())["memories"]
-        assert [m["score"] for m in memories] == [0.0, 0.0]   # a zero query vector scores 0.0, never NaN
-        assert [m["id"] for m in memories] == sorted(m["id"] for m in memories)   # ties by id
+        assert [m["score"] for m in memories] == [0.0, 0.0]
+        assert [m["id"] for m in memories] == sorted(m["id"] for m in memories)
     assert (await client.get("/v1/users/u1/recall?q=!!!")).status == 200
-    for k, expected in [("0", 1), ("-5", 1), ("1", 1), ("1000", 2)]:   # clamped to 1..100
+    for k, expected in [("0", 1), ("-5", 1), ("1", 1), ("1000", 2)]:
         r = await client.get("/v1/users/u1/recall", params={"q": "x", "k": k})
         assert r.status == 200 and len((await r.json())["memories"]) == expected, k
-    for query in ["q=x&k=abc", "q=x&k=1.5", "q=x&k=", "k=3", ""]:   # junk k or no q
+    for query in ["q=x&k=abc", "q=x&k=1.5", "q=x&k=", "k=3", ""]:
         r = await client.get(f"/v1/users/u1/recall?{query}")
         assert r.status == 400, query
         assert "error" in await r.json()
@@ -118,10 +118,10 @@ async def test_list_pagination_visits_every_memory_once(client, store):
     assert sizes == [2, 2, 1]
     assert sorted(seen, key=lambda m: m["id"]) == sorted(everything, key=lambda m: m["id"])
 
-    r = await client.get("/v1/users/u1/memories", params={"limit": "0"})   # clamped to 1
+    r = await client.get("/v1/users/u1/memories", params={"limit": "0"})
     page = await r.json()
     assert len(page["memories"]) == 1 and page["next_cursor"] == page["memories"][0]["id"]
-    r = await client.get("/v1/users/u1/memories", params={"limit": "5"})   # exactly the last page
+    r = await client.get("/v1/users/u1/memories", params={"limit": "5"})
     assert (await r.json())["next_cursor"] is None
     for limit in ["abc", "2.0", ""]:
         r = await client.get("/v1/users/u1/memories", params={"limit": limit})
@@ -153,7 +153,7 @@ async def test_delete_disconnect_connect_are_idempotent_2xx(client, store):
         assert r.status == 200 and await r.json() == {"ok": True}
     assert await list_all(client) == []
     for _ in range(2):
-        r = await client.post("/v1/users/u1/sources/gmail/connect")   # empty body is fine too
+        r = await client.post("/v1/users/u1/sources/gmail/connect")
         assert r.status == 200 and await r.json() == {"ok": True}
     assert [m["text"] for m in await list_all(client)] == [A]
     r = await client.post("/v1/users/u1/sources/never-seen/disconnect", json={})
@@ -161,8 +161,6 @@ async def test_delete_disconnect_connect_are_idempotent_2xx(client, store):
 
 
 async def test_writes_notify_the_engine_after_commit(client, engine, store):
-    """Every write that leaves work behind tells the engine, so nothing waits for a restart."""
-
     async def settled():
         assert await engine.drain(15)
         assert await store.pending_items() == [] and await store.dirty_topics() == []
@@ -172,7 +170,7 @@ async def test_writes_notify_the_engine_after_commit(client, engine, store):
     await settled()
     assert sum(m["kind"] == "summary" for m in await list_all(client)) == 1
     assert (await client.post("/v1/events", json=event("i0", "Thanks!", version=2))).status == 200
-    await settled()   # the edit removed A: the summary went with it
+    await settled()
     assert {m["text"] for m in await list_all(client)} == {B, C}
     assert (await client.post("/v1/events", json=event("i3", A, source_id="gcal"))).status == 200
     await settled()
@@ -188,7 +186,7 @@ async def test_writes_notify_the_engine_after_commit(client, engine, store):
     assert [m["text"] for m in await list_all(client)] == [A]
 
 
-async def test_path_ids_postgres_cannot_store_are_400(client):   # R11, for IDs in the path
+async def test_path_ids_postgres_cannot_store_are_400(client):
     for method, path in [("DELETE", "/v1/users/u%001/items/gmail/i1"), ("DELETE", "/v1/users/u1/items/gmail/i%00"),
                          ("POST", "/v1/users/u1/sources/s%00/disconnect"), ("GET", "/v1/users/u%00/memories"),
                          ("GET", "/v1/users/u%00/recall?q=x"), ("GET", "/v1/users/u1/memories/mem_a_%00")]:
@@ -196,7 +194,6 @@ async def test_path_ids_postgres_cannot_store_are_400(client):   # R11, for IDs 
         assert r.status == 400 and "error" in await r.json(), path
 
 
-# Past Postgres's btree row limit (about 2,700 bytes), and random, so it does not compress below it.
 HUGE_ID = secrets.token_hex(2000)
 ID_ROUTES = [("DELETE", "/v1/users/{}/items/gmail/i1"), ("DELETE", "/v1/users/u1/items/{}/i1"),
              ("DELETE", "/v1/users/u1/items/gmail/{}"), ("POST", "/v1/users/{}/sources/gmail/disconnect"),
@@ -204,7 +201,7 @@ ID_ROUTES = [("DELETE", "/v1/users/{}/items/gmail/i1"), ("DELETE", "/v1/users/u1
              ("GET", "/v1/users/{}/memories"), ("GET", "/v1/users/{}/memories/mem_a_1")]
 
 
-async def test_ids_outside_the_api_grammar_are_400(client, engine, pg):   # R21
+async def test_ids_outside_the_api_grammar_are_400(client, engine, pg):
     for value in INVALID_IDS + [HUGE_ID]:
         for field in ("user_id", "source_id", "item_id"):
             r = await client.post("/v1/events", data=json.dumps(BASE | {field: value}))
@@ -220,11 +217,11 @@ async def test_ids_outside_the_api_grammar_are_400(client, engine, pg):   # R21
     assert await pg.fetchval("SELECT count(*) FROM sources") == 0
 
 
-async def test_ids_in_the_api_grammar_are_accepted(client, store):   # R21, R38
+async def test_ids_in_the_api_grammar_are_accepted(client, store):
     for value in VALID_IDS:
         r = await client.post("/v1/events", json=BASE | {"user_id": value, "source_id": value, "item_id": value})
         assert r.status == 200, value
-    async with asyncio.timeout(10):   # each extraction writes the item's backer row, the widest key
+    async with asyncio.timeout(10):
         while await store.pending_items():
             await asyncio.sleep(0.01)
     for value in VALID_IDS:
@@ -236,20 +233,17 @@ async def test_ids_in_the_api_grammar_are_accepted(client, store):   # R21, R38
             assert r.status == (404 if path.endswith("/mem_a_1") else 200), (method, path[:80])
 
 
-async def test_health_is_503_until_ready(unready_client):   # Review Focus 4
+async def test_health_is_503_until_ready(unready_client):
     r = await unready_client.get("/v1/health")
     assert r.status == 503 and "error" in await r.json()
     for method, path in [("POST", "/v1/events"), ("GET", "/v1/users/u1/recall?q=x"), ("GET", "/v1/users/u1/memories"),
                          ("GET", "/v1/users/u1/memories/mem_a_1"), ("DELETE", "/v1/users/u1/items/gmail/i1"),
                          ("POST", "/v1/users/u1/sources/gmail/connect")]:
         r = await unready_client.request(method, path, json=BASE)
-        assert r.status == 503, path   # retryable: the harness tries writes again
+        assert r.status == 503, path
     unready_client.server.app[STATE].ready = True
     r = await unready_client.get("/v1/health")
     assert r.status == 200 and await r.json() == {"ok": True}
-
-
-# --- startup against a database that is not up yet ------------------------------------------------
 
 
 def free_port() -> int:
@@ -259,14 +253,12 @@ def free_port() -> int:
 
 
 def dsn_via(port: int, **query: str) -> str:
-    """TEST_DATABASE_URL, but at 127.0.0.1:port."""
     url = urlsplit(TEST_DATABASE_URL)
     return url._replace(netloc=f"{url.username}:{url.password}@127.0.0.1:{port}", query=urlencode(query)).geturl()
 
 
 @contextlib.asynccontextmanager
 async def tcp_proxy(port: int):
-    """While the block runs, 127.0.0.1:port forwards to the test database: the database 'comes up'."""
     target = urlsplit(TEST_DATABASE_URL)
     writers: set[asyncio.StreamWriter] = set()
 
@@ -295,11 +287,11 @@ async def tcp_proxy(port: int):
         await server.wait_closed()
 
 
-async def test_create_pool_waits_for_database():   # Review Focus 4, R5
+async def test_create_pool_waits_for_database():
     port = free_port()
     connecting = asyncio.create_task(create_pool(dsn_via(port), timeout_s=30, min_size=1, max_size=2))
     await asyncio.sleep(1.5)
-    assert not connecting.done()   # nothing listens on the port yet: still retrying
+    assert not connecting.done()
     async with tcp_proxy(port):
         pool = await asyncio.wait_for(connecting, 10)
         try:
@@ -309,7 +301,6 @@ async def test_create_pool_waits_for_database():   # Review Focus 4, R5
 
 
 async def wait_for_status(http: aiohttp.ClientSession, url: str, status: int, timeout_s: float) -> int | None:
-    """Poll GET url until it answers `status`. Returns the last status seen (None: never reachable)."""
     deadline = time.monotonic() + timeout_s
     seen = None
     while time.monotonic() < deadline:
@@ -324,7 +315,6 @@ async def wait_for_status(http: aiohttp.ClientSession, url: str, status: int, ti
 
 @contextlib.asynccontextmanager
 async def fresh_schema():
-    """A new schema t_<hex> on the test database, dropped afterwards. Yields (name, admin connection)."""
     schema = "t_" + secrets.token_hex(8)
     admin = await asyncpg.connect(TEST_DATABASE_URL)
     await admin.execute(f"CREATE SCHEMA {schema}")
@@ -335,7 +325,7 @@ async def fresh_schema():
         await admin.close()
 
 
-async def test_startup_answers_503_until_the_database_is_up(sidecar_url):   # Review Focus 4
+async def test_startup_answers_503_until_the_database_is_up(sidecar_url):
     async with fresh_schema() as (schema, admin), aiohttp.ClientSession() as http:
         db_port, http_port = free_port(), free_port()
         base = f"http://127.0.0.1:{http_port}"
@@ -344,9 +334,9 @@ async def test_startup_answers_503_until_the_database_is_up(sidecar_url):   # Re
             serve(Config(dsn_via(db_port, search_path=schema), sidecar_url, http_port, 4, PERMANENT), stop)
         )
         try:
-            assert await wait_for_status(http, base + "/v1/health", 503, 5) == 503   # listening before the DB is up
+            assert await wait_for_status(http, base + "/v1/health", 503, 5) == 503
             await asyncio.sleep(1)
-            assert await wait_for_status(http, base + "/v1/health", 200, 0.2) == 503   # still retrying, not crashed
+            assert await wait_for_status(http, base + "/v1/health", 200, 0.2) == 503
             async with http.post(base + "/v1/events", json=BASE) as r:
                 assert r.status == 503
             async with tcp_proxy(db_port):
@@ -354,7 +344,7 @@ async def test_startup_answers_503_until_the_database_is_up(sidecar_url):   # Re
                 async with http.post(base + "/v1/events", json=BASE) as r:
                     assert r.status == 200
                 stop.set()
-                await asyncio.wait_for(service, 15)   # stops cleanly, closing its pool while the DB is up
+                await asyncio.wait_for(service, 15)
         finally:
             stop.set()
             with contextlib.suppress(asyncio.CancelledError):
@@ -363,8 +353,6 @@ async def test_startup_answers_503_until_the_database_is_up(sidecar_url):   # Re
 
 
 async def test_service_stops_if_the_dispatcher_fails(sidecar_url, monkeypatch):
-    """A dead dispatcher would leave a service that acknowledges writes but never extracts them."""
-
     async def broken_run(self):
         raise RuntimeError("dispatcher bug")
 
@@ -374,7 +362,7 @@ async def test_service_stops_if_the_dispatcher_fails(sidecar_url, monkeypatch):
                         PERMANENT)
         service = asyncio.create_task(serve(config, asyncio.Event()))
         done, _ = await asyncio.wait({service}, timeout=15)
-        if not done:   # it should have stopped by itself
+        if not done:
             service.cancel()
             await asyncio.gather(service, return_exceptions=True)
         assert done, "the service kept running without its dispatcher"

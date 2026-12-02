@@ -1,5 +1,3 @@
-"""Connection pool and schema setup."""
-
 from __future__ import annotations
 
 import asyncio
@@ -16,11 +14,7 @@ RETRY_INTERVAL_S = 0.5
 
 
 async def create_pool(dsn: str, *, timeout_s: float = 120.0, **kwargs) -> asyncpg.Pool:
-    """Open a pool, retrying every 0.5 s until Postgres accepts connections or timeout_s passes.
-
-    The app can start before Postgres is ready (compose restart after kill -9), so any
-    connection error is retried; the last one is raised once the time is up.
-    """
+    """Open a pool, retrying every 0.5 s until Postgres accepts connections or timeout_s passes."""
     deadline = time.monotonic() + timeout_s
     while True:
         try:

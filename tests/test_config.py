@@ -44,7 +44,7 @@ def test_policy_key_missing_means_permanent_like_the_harness(tmp_path):
 
 
 @pytest.mark.parametrize("policy", ["forever", "", None, "PERMANENT"])
-def test_rejects_unknown_policy(tmp_path, policy):   # R7
+def test_rejects_unknown_policy(tmp_path, policy):
     with pytest.raises(ValueError, match="redelete_policy"):
         load_config({"TAKEHOME_CONFIG": policy_file(tmp_path, {"redelete_policy": policy})})
 

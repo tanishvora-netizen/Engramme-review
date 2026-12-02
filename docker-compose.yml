@@ -1,6 +1,5 @@
-# `docker compose up` starts the whole stack. The harness's crash scenario SIGKILLs every
-# container without the label takehome.persistent=true (here only `app`), then runs
-# `docker compose up -d`; the app reconnects to Postgres and requeues pending work on start.
+# The harness's crash scenario SIGKILLs every container without the label
+# takehome.persistent=true (here only `app`), then runs `docker compose up -d`.
 services:
   memkit:
     build: ./starter-kit
@@ -38,8 +37,6 @@ services:
     environment:
       DATABASE_URL: postgres://postgres:takehome@db:5432/postgres
       MEMKIT_URL: http://memkit:7070
-    # The service reads its redelete policy from the same file as the harness. load_config looks
-    # for takehome.json in the working directory, /srv. After a policy change, restart the app.
     volumes:
       - ./takehome.json:/srv/takehome.json:ro
     depends_on:

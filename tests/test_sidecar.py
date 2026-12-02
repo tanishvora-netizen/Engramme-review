@@ -11,7 +11,7 @@ from tests.helpers import A, B, C, admin_config, facts
 
 
 async def test_extract_and_consolidate(sidecar_url):
-    await admin_config(sidecar_url, failure_rate=0.0)  # the default 2% would make this test flaky
+    await admin_config(sidecar_url, failure_rate=0.0)
     c = SidecarClient(sidecar_url)
     try:
         [f] = await c.extract("Ana is leading the Atlas project. Thanks for the update.")
@@ -41,7 +41,7 @@ async def test_calls_do_not_wait_for_a_delayed_ack(sidecar_url):
             took.append(time.perf_counter() - started)
     finally:
         await c.close()
-    assert statistics.median(took) < 0.02, took  # about 0.044 s per call on a kept-alive connection
+    assert statistics.median(took) < 0.02, took
 
 
 async def test_transient_failures_are_retryable(sidecar_url):
@@ -99,8 +99,6 @@ def test_backoff_bounds():
 
 @contextlib.asynccontextmanager
 async def stub_sidecar(body: bytes):
-    """A sidecar stand-in that answers every call with 200 and `body`. Yields its URL."""
-
     async def reply(request: web.Request) -> web.Response:
         return web.Response(body=body, content_type="application/json")
 
@@ -128,12 +126,12 @@ async def stub_sidecar(body: bytes):
         ("extract", b'{"memories": "x"}'),
         ("extract", b'{"memories": [{"fact_key": "k", "topic": "t"}]}'),
         ("extract", b'{"memories": [{"fact_key": 1, "topic": "t", "text": "x"}]}'),
-        ("extract", b'{"memories": [{"fact_key": "k", "topic": "t", "text": "\xff"}]}'),  # not UTF-8
+        ("extract", b'{"memories": [{"fact_key": "k", "topic": "t", "text": "\xff"}]}'),
         ("consolidate", b"not json"),
         ("consolidate", b"{}"),
         ("consolidate", b'{"summary": "x"}'),
         ("consolidate", b'{"summary": {"text": null}}'),
-        ("consolidate", b'{"summary": {"topic": "t", "text": "\xff"}}'),  # not UTF-8
+        ("consolidate", b'{"summary": {"topic": "t", "text": "\xff"}}'),
     ],
 )
 async def test_malformed_response_is_retryable(call, body):

@@ -43,7 +43,7 @@ def test_parse_rejects(patch):
 
 @pytest.mark.parametrize("patch", [{"content": "a\x00b"}, {"content": "lone \ud800 surrogate"},
     {"user_id": "u\x00"}, {"source_id": "\udfff"}, {"item_id": "i-\ud83d"}])
-def test_parse_rejects_text_postgres_cannot_store(patch):   # R11: NUL and lone surrogates are a 400, not a DB error
+def test_parse_rejects_text_postgres_cannot_store(patch):
     body = {"user_id": "u1", "source_id": "s", "item_id": "i", "version": 1, "kind": "upsert", "content": "x"} | patch
     with pytest.raises(ValueError):
         Event.parse(body)
@@ -56,20 +56,20 @@ def test_parse_accepts_any_other_unicode():
 
 
 @pytest.mark.parametrize("value", VALID_IDS)
-def test_parse_accepts_ids_in_the_api_grammar(value):   # R21
+def test_parse_accepts_ids_in_the_api_grammar(value):
     for field in ID_FIELDS:
         assert getattr(Event.parse(upsert(**{field: value})), field) == value
 
 
 @pytest.mark.parametrize("value", INVALID_IDS)
-def test_parse_rejects_ids_outside_the_api_grammar(value):   # R21
+def test_parse_rejects_ids_outside_the_api_grammar(value):
     for field in ID_FIELDS:
         with pytest.raises(ValueError, match=field):
             Event.parse(upsert(**{field: value}))
 
 
 @pytest.mark.parametrize("scenario", sorted(SCENARIOS))
-def test_parse_accepts_every_id_the_harness_generates(scenario):   # R21
+def test_parse_accepts_every_id_the_harness_generates(scenario):
     run = Run(SimpleNamespace(seed=999_999, policy=PERMANENT, service=None), scenario)
     for user_id in run.users(10):
         for source_id in SOURCES:
@@ -77,7 +77,7 @@ def test_parse_accepts_every_id_the_harness_generates(scenario):   # R21
             assert Event.parse(upsert(**dict(zip(ID_FIELDS, key)))).key == key
 
 
-def test_parse_accepts_the_largest_bigint_version():   # R6: versions are stored as BIGINT
+def test_parse_accepts_the_largest_bigint_version():
     body = {"user_id": "u1", "source_id": "s", "item_id": "i", "version": 2**63 - 1, "kind": "upsert", "content": "x"}
     assert Event.parse(body).version == 2**63 - 1
 
@@ -90,7 +90,7 @@ def test_parse_accepts_the_largest_bigint_version():   # R6: versions are stored
     (ItemState(3, 3), 9, PERMANENT, Action.IGNORE),
     (ItemState(3, 3), 3, RESTORES, Action.IGNORE),
     (ItemState(3, 3), 4, RESTORES, Action.RESTORE),
-    (ItemState(0, 0), 1, RESTORES, Action.RESTORE),   # user forgot an item we never saw
+    (ItemState(0, 0), 1, RESTORES, Action.RESTORE),
     (ItemState(0, 0), 1, PERMANENT, Action.IGNORE),
 ])
 def test_decide_event_matches_reference(current, version, policy, expected):

@@ -15,8 +15,7 @@ Steps, in the order `all` runs them:
     crash                 SIGKILL mid-backfill: nothing acknowledged is lost, and it converges
 
 Each step creates its own user (demo-<step>-<random>), so any step can be re-run without
-resetting the database. What the service should hold after each write comes from the public
-harness's reference model. `crash` runs `docker compose` in the repo root, so run it on the
+resetting the database. `crash` runs `docker compose` in the repo root, so run it on the
 machine that hosts the stack.
 """
 
@@ -46,15 +45,12 @@ REPO = Path(__file__).resolve().parent.parent
 POLL_S = 0.1
 REPORT_EVERY_S = 3.0
 SETTLE_TIMEOUT_S = 30.0
-WRITE_DEADLINE_S = 120.0  # long enough to retry a write across an app restart
+WRITE_DEADLINE_S = 120.0
 REQUEST_TIMEOUT_S = 30.0
 COMPOSE_TIMEOUT_S = 120.0
 BACKFILL_ITEMS = 20_000
 CRASH_ITEMS = 3_000
-CRASH_KILL_AFTER = 1_000  # acknowledgements before the kill
-# A wrongly accepted event would wait in a one-item live queue, which the scheduler serves within
-# a few calls even while a backfill drains, so its extraction would land in well under a second.
-# 5 s also covers several retries of a failed call (backoff doubles from 50 ms).
+CRASH_KILL_AFTER = 1_000
 HOLD_S = 5.0
 
 SHARED_FACT = "Ana is leading the Atlas project."
@@ -69,10 +65,8 @@ OSAKA_EDIT = "Chen is flying to Osaka on May 5. The hotel in Osaka is booked for
 
 
 class DemoFailed(Exception):
-    """A step did not see what it expected. main() prints it without a traceback."""
+    """A step did not see what it expected."""
 
-
-# Output. Colour only on a terminal, so a saved transcript stays plain text.
 
 _COLOUR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
 
@@ -110,7 +104,7 @@ def outcome(text: str) -> None:
 
 
 def short(memory_id: str) -> str:
-    return memory_id[:14]  # the kind prefix and 8 hex digits: unique enough to tell them apart
+    return memory_id[:14]
 
 
 def lineage_items(memory: dict) -> list[str]:
@@ -124,7 +118,6 @@ def lineage_text(memory: dict, limit: int = 4) -> str:
 
 
 def show(memories: list[dict]) -> None:
-    """Atomics as one line each (id, text, lineage), then summaries."""
     if not memories:
         note(dim("(no memories)"))
         return
@@ -137,7 +130,7 @@ def show(memories: list[dict]) -> None:
 
 
 def show_summary(summary: dict) -> None:
-    indent = " " * 18  # lines up with the text column of show()
+    indent = " " * 18
     first, *rest = textwrap.wrap(summary["text"], 84)
     note(f"{short(summary['id'])}  {first}")
     for line in rest:
@@ -165,14 +158,10 @@ def items_in_lineage(memories: list[dict], source_id: str) -> set[str]:
     return {i["item_id"] for m in memories for i in m["lineage"]["items"] if i["source_id"] == source_id}
 
 
-# Waiting. A check returns None once satisfied, or else a reason that says what is still missing.
-
 Check = Callable[[], Awaitable[str | None]]
 
 
 async def wait_until(what: str, check: Check, timeout_s: float = SETTLE_TIMEOUT_S, poll_s: float = POLL_S) -> float:
-    """Poll `check` until it is satisfied and return how many seconds that took. A long wait
-    prints the check's reason every few seconds; a timeout fails the step with it."""
     print(f"  waiting for {what} ...", end="", flush=True)
     start = time.monotonic()
     next_report = REPORT_EVERY_S
@@ -196,8 +185,6 @@ async def wait_until(what: str, check: Check, timeout_s: float = SETTLE_TIMEOUT_
 
 
 async def hold(what: str, check: Check, seconds: float = HOLD_S) -> None:
-    """Check for `seconds` that `check` stays satisfied. Showing that something does not come
-    back needs a window: a wrongly accepted event would only surface after its extraction."""
     print(f"  checking for {seconds:.0f} s that {what} ...", end="", flush=True)
     deadline = time.monotonic() + seconds
     reads = 0
@@ -216,9 +203,6 @@ def _q(part: str) -> str:
 
 
 class Service:
-    """The HTTP API. Writes are retried until acknowledged, as a source would retry them (that
-    carries them across an app restart); reads fail the step on any unexpected status."""
-
     def __init__(self, session: aiohttp.ClientSession, url: str):
         self._session = session
         self.url = url.rstrip("/")
@@ -253,7 +237,6 @@ class Service:
                 return found
 
     async def health(self) -> str:
-        """The health endpoint's status code, or why nothing answered."""
         try:
             async with self._session.get(self.url + "/v1/health", timeout=aiohttp.ClientTimeout(total=2)) as resp:
                 return str(resp.status)
@@ -273,7 +256,7 @@ class Service:
                     if resp.status < 500 and resp.status != 429:
                         raise DemoFailed(f"{method} {path} returned {resp.status}: {(await resp.text())[:200]}")
             except (aiohttp.ClientError, TimeoutError):
-                pass  # the app is down or restarting: retry
+                pass
             if time.monotonic() > deadline:
                 raise DemoFailed(f"{method} {path} was not acknowledged within {WRITE_DEADLINE_S:.0f} s")
             self.retried_writes += 1
@@ -294,9 +277,6 @@ def declared_policy() -> str:
 
 
 class DemoUser:
-    """A fresh user for one step. Each acknowledged write is also applied to the harness's
-    reference model, which then says exactly what the service should hold."""
-
     def __init__(self, service: Service, step: str):
         self.id = f"demo-{step}-{secrets.token_hex(3)}"
         self.service = service
@@ -313,7 +293,6 @@ class DemoUser:
         note(f"POST   event {source_id}/{item_id} v{version}  " + dim(f'"{content}"'))
 
     async def send_all(self, events: list[Event], concurrency: int, acks: list[tuple[float, Event]]) -> None:
-        """Send with `concurrency` writers, appending (time acknowledged, event) to `acks`."""
         remaining = iter(events)
 
         async def writer() -> None:
@@ -343,12 +322,10 @@ class DemoUser:
         return await self.service.memories(self.id)
 
     async def mismatch(self) -> str | None:
-        """None if the service holds exactly what the reference model expects, else the first difference."""
         problems = compare_user(self.id, self.reference.user_state(self.id), await self.memories())
         return problems[0] if problems else None
 
     async def settled(self) -> list[dict]:
-        """Wait until the service holds exactly the expected memories, and return them."""
         await wait_until("the memories to match the expected state", self.mismatch)
         return await self.memories()
 
@@ -361,8 +338,6 @@ def start_step(service: Service, step: str, title: str) -> DemoUser:
 
 
 def backfill_events(user: DemoUser, source_id: str, count: int) -> list[Event]:
-    """Items shaped like the harness's backfill scenario: each states 1 to 5 facts drawn from a
-    pool of 6 topics with 8 facts each, plus filler sentences."""
     workload = Workload(random.Random(), user.id)
     pool = workload.fact_pool(6, 8)
     return [
@@ -373,7 +348,7 @@ def backfill_events(user: DemoUser, source_id: str, count: int) -> list[Event]:
 async def wait_for_sender(sender: asyncio.Task, acks: list[tuple[float, Event]], total: int, what: str) -> float:
     async def unfinished() -> str | None:
         if sender.done():
-            sender.result()  # raises if a write failed
+            sender.result()
             return None
         return f"{len(acks):,} of {total:,} acknowledged"
 
@@ -419,9 +394,6 @@ async def edit(service: Service) -> None:
 
 
 def compare_ids(before: list[dict], after: list[dict]) -> Counter:
-    """Print each memory's ID before and after, and count each status. Fails if a fact stated
-    both times changed ID."""
-
     def label(memory: dict) -> str:
         return memory["text"] if memory["kind"] == "atomic" else f"summary of {memory['topic']}"
 
@@ -472,7 +444,6 @@ async def live_during_backfill(service: Service) -> None:
         return None if any(is_live_hit(h) for h in hits) else "not in the top 3 yet"
 
     elapsed = await wait_until("recall to return it", not_recalled)
-    # Counted just after the hit, so this slightly understates the backlog at that moment.
     waiting = BACKFILL_ITEMS - len(items_in_lineage(await user.memories(), "gdrive"))
     hits = await service.recall(user.id, LIVE_FACT, k=3)
     show([h for h in hits if is_live_hit(h)])
@@ -529,7 +500,6 @@ async def forget(service: Service) -> None:
 
 
 async def check_gone_at_once(service: Service, user: DemoUser, memory_id: str, summary_id: str) -> None:
-    """Reads sent right after the delete's 2xx: none may show the forgotten fact."""
     acked = time.monotonic()
 
     def since() -> str:
@@ -600,7 +570,7 @@ async def crash(service: Service) -> None:
 
     async def too_few_acks() -> str | None:
         if sender.done():
-            sender.result()  # raises if a write failed
+            sender.result()
         return None if len(acks) >= CRASH_KILL_AFTER else f"{len(acks):,} acknowledged"
 
     await wait_until(f"{CRASH_KILL_AFTER:,} acknowledgements", too_few_acks)
@@ -609,15 +579,13 @@ async def crash(service: Service) -> None:
 
     caption("Kill the app with SIGKILL while it ingests and extracts")
     await compose("kill", "-s", "SIGKILL", "app")
-    # The old process is dead once the command returns: anything acknowledged by then came from it.
     killed_at = time.monotonic()
     before_kill = {event.item_id for at, event in acks if at < killed_at}
     note(f"GET    health -> {await service.health()}")
     note(f"{len(before_kill):,} events were acknowledged before the kill")
-    # No write can be acknowledged while the app is down, so a sender that is done now finished first.
     sending = not sender.done()
     if not sending:
-        sender.result()  # raises if a write failed
+        sender.result()
         note(f"the sender had finished all {CRASH_ITEMS:,} writes before the kill, so the kill hit extraction only")
 
     caption("Restart the app" + ("; the sender keeps retrying the writes it has not had a 2xx for" if sending else ""))
@@ -664,8 +632,6 @@ def healthy(service: Service) -> Check:
 
 
 async def compose(*args: str) -> None:
-    """Run `docker compose <args>` in the repo root. Prints the command while it waits for it,
-    then how long it took. Fails the step if it does not exit within COMPOSE_TIMEOUT_S."""
     command = f"docker compose {' '.join(args)}"
     print(f"  $ {command} ...", end="", flush=True)
     start = time.monotonic()
@@ -690,7 +656,6 @@ async def compose(*args: str) -> None:
 
 
 async def recovery_log_line(since: float) -> str | None:
-    """The restarted app's startup log line that counts the work it found waiting."""
     process = await asyncio.create_subprocess_exec(
         "docker", "compose", "logs", "--no-log-prefix", "--since", str(int(since)), "app",
         cwd=REPO, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
@@ -700,7 +665,7 @@ async def recovery_log_line(since: float) -> str | None:
     except TimeoutError:
         process.kill()
         await process.wait()
-        return None  # the log line is shown only as context, so skip it
+        return None
     lines = [line for line in stdout.decode().splitlines() if ": recovered " in line]
     return lines[-1].split(": ", 1)[1] if lines else None
 

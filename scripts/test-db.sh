@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # Start a throwaway Postgres 16 for the tests on localhost:5433 (password "test").
-# Tests read TEST_DATABASE_URL (default postgres://postgres:test@localhost:5433/postgres).
 # It uses the same collation as docker-compose.yml. Byte-order comparison keeps ID lookups fast
 # for every script.
 set -euo pipefail

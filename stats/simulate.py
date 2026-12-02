@@ -18,14 +18,14 @@ from fractions import Fraction
 
 import numpy as np
 
-LOW, HIGH = 50, 400  # preprocessing time bounds, ms
+LOW, HIGH = 50, 400
 SPAN = HIGH - LOW
-DUPLICATE_AT = 200  # ms
+DUPLICATE_AT = 200
 GPU_MS = 1000
 P = 0.95
-Z = 1.959963984540054  # standard normal 0.975 quantile, for two-sided 95% intervals
+Z = 1.959963984540054
 SIZES = (100, 10_000)
-CHUNK_REQUESTS = 1_000_000  # requests simulated at once; keeps peak memory under 100 MB
+CHUNK_REQUESTS = 1_000_000
 
 
 def survival(t: float, duplicates: bool) -> float:
@@ -65,7 +65,6 @@ def exact_probabilities() -> tuple[Fraction, Fraction, Fraction]:
 def simulate(
     n: int, batches: int, rng: np.random.Generator
 ) -> tuple[np.ndarray, np.ndarray, int, int]:
-    """Per-batch latencies without and with duplicates, from the same original times."""
     latency_no_dup = np.empty(batches)
     latency_dup = np.empty(batches)
     duplicated = duplicate_first = 0
@@ -102,7 +101,6 @@ def quantile_ci(samples: np.ndarray) -> tuple[float, float, float]:
 
 
 def proportion_ci(hits: int, total: int) -> tuple[float, float, float]:
-    """Share and its normal-approximation 95% interval."""
     p = hits / total
     half = Z * math.sqrt(p * (1 - p) / total)
     return p, p - half, p + half

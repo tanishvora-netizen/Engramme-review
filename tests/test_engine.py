@@ -32,7 +32,6 @@ async def ingest_all(store, engine, items):
 
 
 async def assert_converged(store, items):
-    """Every user's memories match the reference, and no background work is left in the database."""
     for user in sorted({k[0] for k in items}):
         assert problems(user, live(items, user), await store.visible_memories(user)) == []
     assert await store.pending_items() == []
@@ -40,13 +39,10 @@ async def assert_converged(store, items):
 
 
 def extract_locally(content: str) -> list[Fact]:
-    """Test-only stand-in for an extraction that committed before a crash."""
     return [Fact(m.fact_key, m.topic, m.text) for m in core.extract(content)]
 
 
 class FailingSidecar:
-    """Wraps a SidecarClient: the first `failures` calls raise `exc` instead of reaching the sidecar."""
-
     def __init__(self, real: SidecarClient, failures: int, exc: Exception):
         self.real, self.failures, self.exc = real, failures, exc
 
@@ -78,7 +74,7 @@ async def test_converges_under_heavy_failure(engine, store, sidecar_url):
     await ingest_all(store, engine, items)
     assert await engine.drain(60)
     await assert_converged(store, items)
-    assert (await admin_stats(sidecar_url))["transient_failures"] > 0  # the retry path really ran
+    assert (await admin_stats(sidecar_url))["transient_failures"] > 0
 
 
 async def test_never_exceeds_slot_limit(engine, store, sidecar_url):
@@ -91,13 +87,11 @@ async def test_never_exceeds_slot_limit(engine, store, sidecar_url):
     assert await engine.drain(60)
     await assert_converged(store, items)
     peak = (await admin_stats(sidecar_url))["peak_concurrency"]
-    assert 15 <= peak <= 20  # the slots are used, and never exceeded
+    assert 15 <= peak <= 20
 
 
 async def test_recover_picks_up_pending_work(store, sidecar_url):
     items = make_items(seed=4, users=2, per_user=15)
-    # Before the "crash", with no engine running: every item is ingested; t4-u0's items were also
-    # extracted, so its topics are dirty but never consolidated; t4-u1's items are all pending.
     for key, content in items.items():
         await store.ingest(ev(key, 1, content=content))
         if key[0] == "t4-u0":
@@ -117,8 +111,6 @@ async def test_recover_picks_up_pending_work(store, sidecar_url):
 
 
 async def wait_for_calls(sidecar_url, op: str, n: int):
-    """Wait until the sidecar has received n `op` calls."""
-
     async def poll():
         while (await admin_stats(sidecar_url))[f"{op}_calls"] < n:
             await asyncio.sleep(0.01)
@@ -126,7 +118,6 @@ async def wait_for_calls(sidecar_url, op: str, n: int):
     await asyncio.wait_for(poll(), 5)
 
 
-# Without the notify, only the engine's own check of the stale commit can bring the change in.
 @pytest.mark.parametrize("notify", [True, False], ids=["notified", "unnotified"])
 async def test_edit_during_extraction_converges_to_newest_version(engine, store, sidecar_url, notify):
     await admin_config(sidecar_url, latency_min_ms=300, latency_max_ms=300, failure_rate=0.0)
@@ -135,12 +126,12 @@ async def test_edit_during_extraction_converges_to_newest_version(engine, store,
     await store.ingest(ev(key, 1, content=A))
     engine.notify_item(key)
     await wait_for_calls(sidecar_url, "extract", 1)
-    await store.ingest(ev(key, 2, content=B))  # v1's result will be stale when it comes back
+    await store.ingest(ev(key, 2, content=B))
     if notify:
         engine.notify_item(key)
     assert await engine.drain(10)
     await assert_converged(store, {key: B})
-    assert (await admin_stats(sidecar_url))["extract_calls"] == 2  # one stale call, then v2's
+    assert (await admin_stats(sidecar_url))["extract_calls"] == 2
 
 
 @pytest.mark.parametrize("notify", [True, False], ids=["notified", "unnotified"])
@@ -150,12 +141,12 @@ async def test_fact_change_during_consolidation_converges(engine, store, sidecar
     k1, k2 = ("u1", "gmail", "c1"), ("u1", "gdrive", "c2")
     engine.notify_topics("u1", (await seed(store, k1, A, B, C)).dirty_topics)
     await wait_for_calls(sidecar_url, "consolidate", 1)
-    dirty = (await seed(store, k2, D)).dirty_topics  # the summary in flight is now one fact short
+    dirty = (await seed(store, k2, D)).dirty_topics
     if notify:
         engine.notify_topics("u1", dirty)
     assert await engine.drain(10)
     await assert_converged(store, {k1: f"{A} {B} {C}", k2: D})
-    assert (await admin_stats(sidecar_url))["consolidate_calls"] == 2  # one stale call, then the rebuild
+    assert (await admin_stats(sidecar_url))["consolidate_calls"] == 2
 
 
 async def test_unchanged_topics_make_no_sidecar_calls(engine, store, sidecar_url):
@@ -210,7 +201,7 @@ async def test_invalid_request_drops_the_job(store, caplog):
     with caplog.at_level(logging.ERROR):
         async with running(engine):
             engine.notify_item(key)
-            assert await engine.drain(5)  # not retried
+            assert await engine.drain(5)
     assert "400 bad input" in caplog.text
     assert await store.pending_items() == [key]
 
@@ -218,7 +209,7 @@ async def test_invalid_request_drops_the_job(store, caplog):
 async def test_drain_waits_for_jobs_backing_off(store):
     key = ("u1", "gmail", "i1")
     await store.ingest(ev(key, 1, content=A))
-    sidecar = SidecarClient("http://127.0.0.1:1")  # nothing listens: every call is retryable
+    sidecar = SidecarClient("http://127.0.0.1:1")
     try:
         engine = Engine(store, sidecar, Scheduler())
         async with running(engine):
@@ -229,10 +220,6 @@ async def test_drain_waits_for_jobs_backing_off(store):
 
 
 class ScriptedSidecar:
-    """A local stand-in for the sidecar. Call n fails with a RetryableError if script[n] is "F"; any
-    other call answers at once with memkit's own result. Nothing awaits, so the engine sees the
-    outcomes in call order."""
-
     def __init__(self, script: str):
         self.script, self.calls = script, 0
 
@@ -257,8 +244,6 @@ def warnings_in(caplog) -> list[str]:
 async def test_each_sidecar_outage_warns_once_and_once_on_recovery(store, caplog, monkeypatch):
     monkeypatch.setattr("app.engine.backoff_delay", lambda attempt, rng: 0.0)
     items = make_items(seed=8, users=2, per_user=15)
-    # Flaky first: 7 failures, then an answer, so every job fails many times but no 8 calls in a row
-    # do. Then two outages, with a few answers between them.
     n = WARN_AFTER_FAILURES
     sidecar = ScriptedSidecar(("F" * (n - 1) + "S") * 20 + "F" * 5 * n + "S" * 5 + "F" * 5 * n)
     engine = Engine(store, sidecar, Scheduler())
@@ -266,7 +251,7 @@ async def test_each_sidecar_outage_warns_once_and_once_on_recovery(store, caplog
         async with running(engine):
             await ingest_all(store, engine, items)
             assert await engine.drain(30)
-    assert sidecar.calls > len(sidecar.script)   # the whole script ran
+    assert sidecar.calls > len(sidecar.script)
     await assert_converged(store, items)
     warnings = warnings_in(caplog)
     assert len(warnings) == 4, warnings
@@ -288,7 +273,7 @@ async def test_a_job_failing_outside_the_sidecar_is_stuck_not_an_outage(store, c
         return await commit(key, *args)
 
     monkeypatch.setattr(store, "commit_extraction", failing_commit)
-    engine = Engine(store, ScriptedSidecar(""), Scheduler())   # every sidecar call answers
+    engine = Engine(store, ScriptedSidecar(""), Scheduler())
     with caplog.at_level(logging.WARNING, logger="app.engine"):
         async with running(engine):
             await ingest_all(store, engine, items)
@@ -300,8 +285,6 @@ async def test_a_job_failing_outside_the_sidecar_is_stuck_not_an_outage(store, c
 
 
 class DueNowScheduler(Scheduler):
-    """For its first `polls` dispatches, says a topic is due now but hands out no job."""
-
     def __init__(self, polls: int):
         super().__init__()
         self.polls, self.dispatches = polls, 0

@@ -1,10 +1,4 @@
-"""`python -m app`: the service.
-
-The HTTP server listens from the first moment, so /v1/health can answer 503 while the backend
-starts in this order: open the pool (retrying until Postgres accepts connections) -> create the
-schema -> engine.recover() (queue the work a killed process left) -> start the dispatcher ->
-ready. Until ready every route answers 503, which the harness retries.
-"""
+"""`python -m app`: the service."""
 
 from __future__ import annotations
 
@@ -44,19 +38,18 @@ async def serve(config: Config, stop: asyncio.Event) -> None:
         await web.TCPSite(runner, port=config.port).start()
         log.info("listening on port %d", config.port)
         backend = asyncio.create_task(_run_backend(config, state))
-        backend.add_done_callback(lambda _: stop.set())  # it ends only by failing
+        backend.add_done_callback(lambda _: stop.set())
         await stop.wait()
     finally:
         state.ready = False
-        await runner.cleanup()  # finish the requests in flight before the pool closes
+        await runner.cleanup()
         if backend is not None:
             backend.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await backend  # raises the dispatcher's error, if that is why it ended
+                await backend
 
 
 async def _run_backend(config: Config, state: AppState) -> None:
-    """Start the backend, mark the service ready, then run the dispatcher until cancelled."""
     sidecar = SidecarClient(config.memkit_url)
     try:
         pool, engine = await _start(config, sidecar, state)
@@ -64,7 +57,7 @@ async def _run_backend(config: Config, state: AppState) -> None:
             dispatcher = asyncio.create_task(engine.run())
             state.ready = True
             log.info("ready")
-            await dispatcher  # runs until cancelled; cancelling this cancels it too
+            await dispatcher
         finally:
             await pool.close()
     finally:
@@ -72,8 +65,6 @@ async def _run_backend(config: Config, state: AppState) -> None:
 
 
 async def _start(config: Config, sidecar: SidecarClient, state: AppState) -> tuple[asyncpg.Pool, Engine]:
-    """The startup order, retried from the top until it completes. Postgres may come up late or
-    restart meanwhile (a compose restart after kill -9); crashing would only restart-loop."""
     while True:
         pool = await create_pool(
             config.database_url, timeout_s=math.inf, max_size=config.max_inflight + POOL_HEADROOM
@@ -86,7 +77,7 @@ async def _start(config: Config, sidecar: SidecarClient, state: AppState) -> tup
         except BaseException as exc:
             pool.terminate()
             if not isinstance(exc, Exception):
-                raise  # cancelled: the service is stopping
+                raise
             log.exception("startup failed; retrying in %.0f s", STARTUP_RETRY_S)
             await asyncio.sleep(STARTUP_RETRY_S)
             continue

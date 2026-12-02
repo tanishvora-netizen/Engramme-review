@@ -21,8 +21,6 @@ A separate process samples recall at `recall_rate` requests/s from the first eve
 of step 3. It is open loop (a slow reply does not delay the next request), and it is not the
 process that sends events, so the sender's CPU use cannot inflate the read latencies.
 
-This tool reads the sidecar's /admin/stats to see extraction progress; the service never does.
-
 Run from the repo root with the stack up (Python from the venv, which has aiohttp and the kit):
     .venv/bin/python scripts/loadtest.py --users 500 --items 200000 --concurrency 32
 """
@@ -49,10 +47,10 @@ from harness_lib.checks import compare_user, convergence_deadline, facts_in_text
 from harness_lib.reference import expected_state
 from harness_lib.workload import PROJECTS, SOURCES, Event, Workload
 
-WINDOW_S = 10.0  # ack-rate window
+WINDOW_S = 10.0
 WRITE_DEADLINE_S = 180.0  # the harness's: a write not acknowledged by then is an error
 PROBE_TIMEOUT_S = 60.0  # the harness's poller gives up after this
-MIN_GATED_SAMPLES = 20  # recall windows smaller than this are reported, not gated
+MIN_GATED_SAMPLES = 20
 JSON_HEADERS = {"Content-Type": "application/json"}
 ItemKey = tuple[str, str, str]
 
@@ -71,9 +69,6 @@ def ms(seconds: float) -> str:
     return f"{1000 * seconds:.1f} ms"
 
 
-# --- writes ---------------------------------------------------------------------------------------
-
-
 class Writer:
     """Sends writes the way the harness's client does: 429, 5xx and connection errors are
     retried with backoff (50 ms doubling to 2 s, jittered) until acknowledged; any other 4xx,
@@ -82,9 +77,9 @@ class Writer:
     def __init__(self, session: aiohttp.ClientSession, base_url: str):
         self.session = session
         self.base_url = base_url
-        self.acks: list[float] = []  # monotonic time of each acknowledgement
+        self.acks: list[float] = []
         self.retries = 0
-        self.statuses: Counter = Counter()  # every reply, including retried ones
+        self.statuses: Counter = Counter()
         self.errors: list[str] = []
 
     async def send(self, event: Event) -> bool:
@@ -112,7 +107,6 @@ class Writer:
             delay = min(2 * delay, 2.0)
 
     async def send_all(self, events: Iterable[Event], concurrency: int, stop_at: float | None = None) -> list[Event]:
-        """Send with `concurrency` workers until done or `stop_at`. Returns the acknowledged events."""
         it = iter(events)
         acked: list[Event] = []
 
@@ -127,13 +121,7 @@ class Writer:
         return acked
 
 
-# --- the recall sampler (its own process) ---------------------------------------------------------
-
-
 def recall_sampler(base_url: str, rate: float, queries: dict[str, list[str]], stop, conn) -> None:
-    """Child process: GET recall `rate` times a second, each for a random user and one of that
-    user's facts, until `stop` is set. Sends back (start, seconds, status, n_results) per
-    request, plus requests skipped because too many were outstanding, plus its CPU seconds."""
     try:
         samples, skipped = asyncio.run(_sample_recall(base_url, rate, queries, stop))
     except KeyboardInterrupt:  # Ctrl+C reaches the whole process group; the parent reports it
@@ -161,7 +149,7 @@ async def _sample_recall(base_url: str, rate: float, queries: dict[str, list[str
                     status = resp.status
                     if status == 200:
                         n = len(body["memories"])
-            except Exception:  # noqa: BLE001 - any failure counts as an error sample
+            except Exception:
                 status = -1
             samples.append((start, time.monotonic() - start, status, n))
 
@@ -172,7 +160,7 @@ async def _sample_recall(base_url: str, rate: float, queries: dict[str, list[str
                 await asyncio.sleep(next_at - now)
                 continue
             next_at += 1.0 / rate
-            if len(tasks) >= 200:  # the service has stalled; do not pile up requests
+            if len(tasks) >= 200:
                 skipped += 1
                 continue
             user = rng.choice(users)
@@ -183,9 +171,6 @@ async def _sample_recall(base_url: str, rate: float, queries: dict[str, list[str
     return samples, skipped
 
 
-# --- the run --------------------------------------------------------------------------------------
-
-
 class LoadTest:
     def __init__(self, args: argparse.Namespace):
         self.args = args
@@ -194,20 +179,17 @@ class LoadTest:
         seed = args.seed if args.seed is not None else secrets.randbelow(2**31)
         self.seed = seed
         self.rng = random.Random(seed)
-        self.run_id = f"lt{secrets.token_hex(3)}"  # fresh user IDs every run, whatever the seed
+        self.run_id = f"lt{secrets.token_hex(3)}"
         self.workload = Workload(self.rng, self.run_id)
         self.users = [self.workload.user_id(i) for i in range(args.users)]
         self.pools = {u: self.workload.fact_pool(args.topics, args.facts_per_topic) for u in self.users}
-        self.items: dict[str, dict[ItemKey, str]] = {u: {} for u in self.users}  # acknowledged upserts
-        self.expected: dict[str, object] = {}  # user -> UserState, computed when first checked
-        self.phases: list[tuple[str, float, float]] = []  # (name, start, end), monotonic
-        self.stats: list[tuple[float, dict]] = []  # sidecar /admin/stats samples
+        self.items: dict[str, dict[ItemKey, str]] = {u: {} for u in self.users}
+        self.expected: dict[str, object] = {}
+        self.phases: list[tuple[str, float, float]] = []
+        self.stats: list[tuple[float, dict]] = []
         self.out: dict = {"run_id": self.run_id, "seed": seed, "args": vars(args), "cpus": os.cpu_count()}
 
-    # -- workload --
-
     def main_events(self, n: int) -> list[Event]:
-        """n upserts spread evenly over the users (shuffled), each to a random source."""
         owners = [self.users[i % len(self.users)] for i in range(n)]
         self.rng.shuffle(owners)
         wl = self.workload
@@ -219,8 +201,6 @@ class LoadTest:
         for event in events:
             self.items[event.user_id][event.key] = event.content
             self.expected.pop(event.user_id, None)
-
-    # -- sidecar stats --
 
     async def http_json(self, session: aiohttp.ClientSession, method: str, url: str, body: dict | None = None):
         async with session.request(method, url, json=body) as resp:
@@ -239,7 +219,6 @@ class LoadTest:
         return self.stats[-1][1][key] if self.stats else 0
 
     async def wait_idle(self, session: aiohttp.ClientSession) -> None:
-        """Start only once the service has no sidecar work left from an earlier run."""
         for _ in range(60):
             _, a = await self.http_json(session, "GET", self.sidecar_url + "/admin/stats")
             await asyncio.sleep(2.0)
@@ -250,20 +229,15 @@ class LoadTest:
         raise SystemExit("the service never went idle; is another load running?")
 
     async def wait_extracted(self, target: int, since: float, limit_s: float) -> float | None:
-        """Seconds from `since` until the sidecar has completed `target` extractions since the
-        reset at the start (every item here is a new version 1, so each is extracted once)."""
         while time.monotonic() - since < limit_s:
             if self.latest("extract_completed") >= target:
                 return self.stats[-1][0] - since
             await asyncio.sleep(0.5)
         return None
 
-    # -- convergence --
-
     async def list_all(
         self, session: aiohttp.ClientSession, user: str, limit: int = 1000
     ) -> tuple[list[dict], list[float]]:
-        """Every visible memory of the user, and the latency of each page."""
         memories: list[dict] = []
         cursor = None
         latencies = []
@@ -311,12 +285,9 @@ class LoadTest:
                 return False, elapsed, problems[:20]
             await asyncio.sleep(min(1.0, max(0.0, deadline_s - elapsed)))
 
-    # -- recall --
-
     async def recall(
         self, session: aiohttp.ClientSession, user: str, text: str, k: int = 10
     ) -> tuple[list[dict], float, int]:
-        """(results, seconds, reply bytes) of one recall."""
         t0 = time.monotonic()
         async with session.get(f"{self.base_url}/v1/users/{_q(user)}/recall?q={_q(text)}&k={k}") as resp:
             raw = await resp.read()
@@ -325,13 +296,9 @@ class LoadTest:
                 raise RuntimeError(f"recall {user}: {resp.status} {raw[:200]!r}")
         return json.loads(raw)["memories"], latency, len(raw)
 
-    # -- phases --
-
     async def drain_and_converge(
         self, session, label: str, users: list[str], phase_start: float, sent_end: float, n_events: int
     ) -> dict:
-        """Poll convergence from the last ack (`sent_end`) as the harness does, and meanwhile
-        time when the sidecar has extracted every acknowledged item."""
         deadline = convergence_deadline(n_events)
         target = sum(len(v) for v in self.items.values())
         drained_task = asyncio.create_task(self.wait_extracted(target, sent_end, limit_s=max(2 * deadline, 120.0)))
@@ -349,13 +316,10 @@ class LoadTest:
         return out
 
     def stats_at(self, t: float) -> dict:
-        """The last sidecar stats sample taken at or before `t` (the first one if none was)."""
         before = [s for at, s in self.stats if at <= t]
         return before[-1] if before else self.stats[0][1]
 
     def phase_sidecar(self, label: str, start: float, drain_start: float, drain_end: float, end: float) -> dict:
-        """Sidecar work from `start` to `end` (convergence), and the completed calls/s in each
-        full 60 s window of the drain (`drain_start` to `drain_end`, extraction busy)."""
         a, b = self.stats_at(start), self.stats_at(end)
         extractions = b["extract_completed"] - a["extract_completed"]
         rebuilds = b["consolidate_completed"] - a["consolidate_completed"]
@@ -411,7 +375,6 @@ class LoadTest:
             sampler.start()
             child_conn.close()  # the child holds its own copy; now recv() sees EOF if the child dies
 
-            # 1. main ingest
             cpu0, t0 = time.process_time(), time.monotonic()
             stop_at = t0 + args.duration_s if args.duration_s else None
             acked = await writer.send_all(main, args.concurrency, stop_at)
@@ -421,12 +384,10 @@ class LoadTest:
             self.out["main"] = self.ingest_summary("main ingest", writer.acks, t0, t1, len(acked),
                                                    cpu_s=time.process_time() - cpu0)
 
-            # 2. drain
             self.out["main"].update(await self.drain_and_converge(rsession, "main", self.users, t0, t1, len(acked)))
             t2 = time.monotonic()
             self.phases.append(("main drain", t1, t2))
 
-            # 3. backfill with live probes
             if backfill:
                 self.out["backfill"] = await self.backfill_phase(writer, rsession, backfill, heavy, other)
             stop.set()
@@ -437,7 +398,6 @@ class LoadTest:
                 raise SystemExit(f"the recall sampler process died (exit code {sampler.exitcode})") from None
             sampler.join()
 
-            # 4. checks at full scale
             self.out["checks"] = await self.final_checks(rsession, heavy)
             poller.cancel()
 
@@ -458,7 +418,7 @@ class LoadTest:
                 counts[min(n_windows - 1, int((a - t0) / WINDOW_S))] += 1
         widths = [min(WINDOW_S, span - i * WINDOW_S) for i in range(n_windows)]
         windows = [round(c / w, 1) if w > 0 else 0.0 for c, w in zip(counts, widths)]
-        full = windows[:-1] if len(windows) > 1 else windows  # the last window is partial
+        full = windows[:-1] if len(windows) > 1 else windows
         rate = n / span if span else math.nan
         print(f"[{label}] {n} events acked in {span:.1f} s: {rate:.1f} events/s "
               f"(10 s windows: min {min(full):.0f}, median {statistics.median(full):.0f}, max {max(full):.0f}); "
@@ -485,7 +445,7 @@ class LoadTest:
         by_user: dict[str, list[float]] = {heavy: [], other: []}
         polls: list[asyncio.Task] = []
         probe_events: list[Event] = []
-        found: list[tuple[float, int]] = []  # (when, items acknowledged but not yet extracted)
+        found: list[tuple[float, int]] = []
         probes_sent = t0
 
         async def poll(user: str, fact: str, acked_at: float) -> None:
@@ -502,7 +462,7 @@ class LoadTest:
                         _, stats = await self.http_json(rsession, "GET", self.sidecar_url + "/admin/stats")
                         found.append((time.monotonic(), acked_so_far - stats["extract_completed"]))
                     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError):
-                        pass  # only the count is lost, not the latency
+                        pass
                     return
                 await asyncio.sleep(0.25)
             latencies.append(PROBE_TIMEOUT_S)
@@ -515,7 +475,7 @@ class LoadTest:
             if await writer.send(event):
                 probe_events.append(event)
                 polls.append(asyncio.create_task(poll(user, fact, time.monotonic())))
-            probes_sent = time.monotonic()  # the last probe's acknowledgement
+            probes_sent = time.monotonic()
             await asyncio.sleep(0.5)
         acked = await sender
         await asyncio.gather(*polls)
@@ -523,11 +483,9 @@ class LoadTest:
         self.record(acked)
         self.record(probe_events)
         self.phases.append(("backfill", t0, t1))
-        # The ack rate counts the backfill's own sends only, over the time they took.
         summary = self.ingest_summary("backfill sends", writer.acks[n_before:], t0, sent_at[0], len(acked),
                                       cpu_s=math.nan)
         summary["live_latencies_s"] = sorted(latencies)
-        # The backfill's own user, whose recall reads its whole backfill, and a quiet user.
         summary["live_latencies_by_user_s"] = {"backfill user": sorted(by_user[heavy]),
                                                "other user": sorted(by_user[other])}
         summary["live_p50_s"], summary["live_p95_s"] = pct(latencies, 50), pct(latencies, 95)
@@ -538,7 +496,7 @@ class LoadTest:
               f"{probes_sent - t0:.1f} s into the backfill, whose sends took {sent_at[0] - t0:.1f} s; "
               f"when the last probe was found ({last_found[0] - t0:.1f} s in), {last_found[1]} acknowledged "
               f"items were not yet extracted", flush=True)
-        last_write = max(sent_at[0], probes_sent)  # drain and convergence count from the last ack
+        last_write = max(sent_at[0], probes_sent)
         summary.update(await self.drain_and_converge(rsession, "backfill", [heavy, other], t0, last_write,
                                                      len(acked) + len(probe_events)))
         self.phases.append(("backfill drain", t1, time.monotonic()))
@@ -549,7 +507,6 @@ class LoadTest:
         out: dict = {}
         light = [u for u in self.users if u != heavy and self.items[u]] or [heavy]
 
-        # Exact-fact recall: a memory stating the fact must come back in the top 5.
         hits, misses, lat = 0, [], []
         for user in rng.sample(light, min(200, len(light))):
             atomics = sorted(self.expected_state(user).atomics.values(), key=lambda a: a.fact_key)
@@ -565,7 +522,6 @@ class LoadTest:
         print(f"[checks] exact-fact recall in top 5: {hits}/{hits + len(misses)} "
               f"(quiet service: p50 {ms(pct(lat, 50))}, p95 {ms(pct(lat, 95))})")
 
-        # Memories per user, and list cost: one page of 500 vs pages of 50.
         sizes, one_page, paged_total, paged_page, n_pages = [], [], [], [], []
         for user in rng.sample(light, min(20, len(light))):
             memories, _ = await self.list_all(session, user, limit=1000)
@@ -588,7 +544,6 @@ class LoadTest:
               f"{statistics.median(n_pages)} pages, {ms(pct(paged_page, 50))} per page, "
               f"{ms(pct(paged_total, 50))} for all")
 
-        # The heavy user (backfill) reads.
         memories, pages = await self.list_all(session, heavy, limit=1000)
         heavy_lat, sizes_b = [], []
         facts = [f for topic in self.pools[heavy] for f in topic]
@@ -665,13 +620,10 @@ def main() -> int:
 
 
 def verdict(results: dict) -> bool:
-    """Print each floor target with the measured value; True if all are met."""
     main, backfill = results["main"], results.get("backfill")
     sends = [main] + ([backfill] if backfill else [])
     ack_rate = sum(p["events"] for p in sends) / sum(p["seconds"] for p in sends)
     checks = [(f"ingest {ack_rate:.0f} events/s acknowledged (floor 200)", ack_rate >= 200)]
-    # Gate the worst window, not just the whole run, which is mostly drain. A window with fewer
-    # than MIN_GATED_SAMPLES samples is too small for a p95 (it is then nearly the max).
     phases = {name: row for name, row in results["recall_sampler"]["phases"].items()
               if row["n"] >= MIN_GATED_SAMPLES}
     if phases:

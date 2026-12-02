@@ -18,8 +18,8 @@ class Config:
     database_url: str
     memkit_url: str
     port: int
-    max_inflight: int  # sidecar calls in flight at once
-    policy: str  # redelete_policy
+    max_inflight: int
+    policy: str
 
     def describe(self) -> str:
         """One log line of the settings, with the database password left out."""

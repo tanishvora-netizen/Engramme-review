@@ -8,13 +8,11 @@ from app.store import ExtractionCommit
 from tests.helpers import A, B, C, D, ev, facts, key_of, seed, texts
 
 
-# --- the brief's tests -------------------------------------------------------------------------
-
 async def test_new_upsert_is_pending_and_duplicates_are_noops(store):
     k = ("u1", "gmail", "i1")
     assert (await store.ingest(ev(k, 1, content=A))).pending
-    assert not (await store.ingest(ev(k, 1, content=A))).pending      # duplicate
-    assert not (await store.ingest(ev(k, 1, content=B))).pending      # equal version, different content
+    assert not (await store.ingest(ev(k, 1, content=A))).pending
+    assert not (await store.ingest(ev(k, 1, content=B))).pending
     assert await store.load_for_extraction(k) == (1, A)
 
 
@@ -35,7 +33,7 @@ async def test_edit_keeps_ids_of_unchanged_facts(store):
     assert after[A] == ids[A] and B not in after and C in after and r.applied
 
 
-async def test_unchanged_facts_mark_nothing_dirty(store):          # Review Focus 5
+async def test_unchanged_facts_mark_nothing_dirty(store):
     k = ("u1", "gmail", "i1")
     await store.ingest(ev(k, 1, content=A)); await store.commit_extraction(k, 1, facts(A))
     await store.ingest(ev(k, 2, content=A + " Thanks for the update."))
@@ -65,8 +63,6 @@ async def test_concurrent_duplicate_ingest_is_safe(store):
     assert sum(r.pending for r in results) == 1 and await store.pending_items() == [k]
 
 
-# --- schema, reads and edge cases --------------------------------------------------------------
-
 async def test_ensure_schema_is_idempotent(pg, store):
     await ensure_schema(pg)
     await ensure_schema(pg)
@@ -83,7 +79,7 @@ async def test_atomic_memory_fields_and_get_memory(store):
     expected = embed(A)
     assert len(m.embedding) == len(expected) and max(abs(x - y) for x, y in zip(m.embedding, expected)) < 1e-6
     assert await store.get_memory("u1", m.id) == m
-    assert await store.get_memory("u2", m.id) is None                  # IDs are scoped by user
+    assert await store.get_memory("u2", m.id) is None
     assert await store.get_memory("u1", "mem_a_0000") is None and await store.get_memory("u1", "junk") is None
     await store.ingest(ev(k, 2, kind="delete"))
     assert await store.get_memory("u1", m.id) is None
@@ -140,13 +136,13 @@ async def test_dirty_marks_bump_gen_and_keep_first_marked(store, pg):
     await seed(store, ("u1", "gmail", "i1"), A)
     assert await store.dirty_topics() == [("u1", "project:atlas")]
     first = await pg.fetchrow("SELECT gen, first_marked, last_marked FROM dirty_topics")
-    await seed(store, ("u1", "gcal", "i2"), A)                           # a lineage-only change still marks
+    await seed(store, ("u1", "gcal", "i2"), A)
     second = await pg.fetchrow("SELECT gen, first_marked, last_marked FROM dirty_topics")
     assert second["gen"] > first["gen"] and second["first_marked"] == first["first_marked"]
     assert second["last_marked"] > first["last_marked"]
 
 
-async def test_disconnected_source_is_kept_and_hidden(store, pg):     # R2: ingest never reconnects
+async def test_disconnected_source_is_kept_and_hidden(store, pg):
     await store.set_connected("u1", "gmail", False)
     await seed(store, ("u1", "gmail", "i1"), A, B)
     await seed(store, ("u1", "gcal", "i2"), A)
@@ -157,21 +153,20 @@ async def test_disconnected_source_is_kept_and_hidden(store, pg):     # R2: inge
     assert await store.get_memory("u1", atomic_id("u1", key_of(B))) is None
 
 
-async def test_losing_last_backer_deletes_summaries_that_contain_it(store, pg):   # R1
+async def test_losing_last_backer_deletes_summaries_that_contain_it(store, pg):
     await seed(store, ("u1", "gmail", "i1"), A, B, D)
     await seed(store, ("u1", "gmail", "i2"), C)
     await seed(store, ("u1", "gcal", "i3"), B)
-    # A summary built before C existed: its members are A, B and D only.
     await pg.execute(
         "INSERT INTO summaries (user_id, topic, id, text, embedding, member_keys) VALUES ($1, $2, $3, $4, $5, $6)",
         "u1", "project:atlas", "mem_s_x", "Project Atlas: ...", embed("x"), sorted(key_of(t) for t in (A, B, D)))
     count = "SELECT count(*) FROM summaries"
-    await store.ingest(ev(("u1", "gmail", "i2"), 2, kind="delete"))      # C is gone, but not a member
+    await store.ingest(ev(("u1", "gmail", "i2"), 2, kind="delete"))
     assert await pg.fetchval(count) == 1
     await store.ingest(ev(("u1", "gmail", "i1"), 2, content=f"{A} {D}"))
-    await store.commit_extraction(("u1", "gmail", "i1"), 2, facts(A, D))  # B still backed by gcal/i3
+    await store.commit_extraction(("u1", "gmail", "i1"), 2, facts(A, D))
     assert await pg.fetchval(count) == 1
-    await store.ingest(ev(("u1", "gcal", "i3"), 2, kind="delete"))       # B loses its last backer
+    await store.ingest(ev(("u1", "gcal", "i3"), 2, kind="delete"))
     assert await pg.fetchval(count) == 0
 
 
@@ -180,15 +175,13 @@ async def test_restores_policy_reopens_a_tombstoned_item(store, restoring_store)
     await seed(store, k, A)
     await store.forget_item(k)
     assert not (await restoring_store.ingest(ev(k, 1, content=A))).pending
-    assert not (await store.ingest(ev(k, 2, content=B))).pending        # permanent: the tombstone wins
+    assert not (await store.ingest(ev(k, 2, content=B))).pending
     assert await store.load_for_extraction(k) is None and await store.pending_items() == []
     assert (await restoring_store.ingest(ev(k, 2, content=B))).pending
     assert await restoring_store.load_for_extraction(k) == (2, B)
     r = await restoring_store.commit_extraction(k, 2, facts(B))
     assert r.applied and texts(await restoring_store.visible_memories("u1")) == {B}
 
-
-# --- races --------------------------------------------------------------------------------------
 
 async def test_concurrent_add_and_remove_of_a_shared_fact_keeps_it(store):
     for n in range(10):

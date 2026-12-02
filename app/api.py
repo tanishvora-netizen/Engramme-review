@@ -1,10 +1,4 @@
-"""HTTP routes, exactly as starter-kit/API.md describes them.
-
-A write handler runs one Store transaction and replies 200 only once it has returned, i.e.
-committed. Then it tells the engine about any work the write left (an item to extract, topics
-to consolidate). The engine only queues it in memory, so if the process dies first, the
-startup scan finds the same work in Postgres.
-"""
+"""HTTP routes, exactly as starter-kit/API.md describes them."""
 
 from __future__ import annotations
 
@@ -21,7 +15,7 @@ from app.store import Store
 
 log = logging.getLogger(__name__)
 
-RECALL_K = (10, 1, 100)  # default, lowest, highest
+RECALL_K = (10, 1, 100)
 LIST_LIMIT = (500, 1, 1000)
 MAX_BODY_BYTES = 16 * 2**20  # aiohttp's default is 1 MiB, and a 413 would be fatal to the harness
 OK = {"ok": True}
@@ -31,7 +25,7 @@ OK = {"ok": True}
 class AppState:
     store: Store | None = None
     engine: Engine | None = None
-    ready: bool = False  # set once startup finished; until then every route answers 503
+    ready: bool = False
 
 
 STATE = web.AppKey("state", AppState)
@@ -55,8 +49,6 @@ def build_app(state: AppState) -> web.Application:
 
 @web.middleware
 async def _guard(request: web.Request, handler) -> web.StreamResponse:
-    """503 until ready (the harness retries it). An unexpected error is a JSON 500, never a 4xx:
-    the harness treats a 4xx other than 429 as final."""
     if not request.app[STATE].ready and request.path != "/v1/health":
         return _error(503, "starting up")
     try:
@@ -66,9 +58,6 @@ async def _guard(request: web.Request, handler) -> web.StreamResponse:
     except Exception:
         log.exception("%s %s failed", request.method, request.path)
         return _error(500, "internal error")
-
-
-# --- writes ---------------------------------------------------------------------------------------
 
 
 async def post_event(request: web.Request) -> web.Response:
@@ -111,12 +100,9 @@ async def _set_connected(request: web.Request, connected: bool) -> web.Response:
     return web.json_response(OK)
 
 
-# --- reads ----------------------------------------------------------------------------------------
-
-
 async def recall(request: web.Request) -> web.Response:
-    """The top k visible memories by cosine with embed(q), ties by id. embed() returns unit vectors,
-    or all zeros for a query with no word tokens, which scores 0.0 against everything."""
+    """embed() returns unit vectors, or all zeros for a query with no word tokens, which scores 0.0
+    against everything."""
     state = request.app[STATE]
     [user_id] = _path(request, "user_id")
     q = request.query.get("q")
@@ -130,8 +116,6 @@ async def recall(request: web.Request) -> web.Response:
 
 
 async def list_memories(request: web.Request) -> web.Response:
-    """Keyset pagination by id: a page holds the memories after the cursor, and next_cursor is
-    its last id, or null when no memory comes after it."""
     state = request.app[STATE]
     [user_id] = _path(request, "user_id")
     limit = _int_query(request, "limit", *LIST_LIMIT)
@@ -157,9 +141,6 @@ async def health(request: web.Request) -> web.Response:
     return web.json_response(OK) if request.app[STATE].ready else _error(503, "starting up")
 
 
-# --- helpers --------------------------------------------------------------------------------------
-
-
 def _error(status: int, message: str) -> web.Response:
     return web.json_response({"error": message}, status=status)
 
@@ -169,22 +150,19 @@ def _bad_request(message: str) -> web.HTTPBadRequest:
 
 
 def _path(request: web.Request, *names: str) -> list[str]:
-    """The named path parameters, already percent-decoded. 400 for an ID outside the API.md grammar,
-    or a memory ID Postgres cannot store."""
     values = [request.match_info[name] for name in names]
     try:
         for name, value in zip(names, values):
             if name in ID_FIELDS:
                 check_id(name, value)
             else:
-                check_storable(name, value)  # a memory ID is ours, and any other string is just not found
+                check_storable(name, value)
     except ValueError as exc:
         raise _bad_request(str(exc)) from None
     return values
 
 
 def _int_query(request: web.Request, name: str, default: int, lowest: int, highest: int) -> int:
-    """An integer query parameter, clamped to [lowest, highest]. 400 if it is not an integer."""
     raw = request.query.get(name)
     if raw is None:
         return default

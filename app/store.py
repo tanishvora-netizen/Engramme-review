@@ -1,9 +1,4 @@
-"""Every SQL transaction and read. The only module that talks to Postgres.
-
-Locking (spec, Concurrency model): a plain upsert locks only its item row. Anything that
-changes memories takes the user's advisory lock first, then the item row FOR UPDATE, so
-memory changes serialize per user and the lock order is the same everywhere.
-"""
+"""Every SQL transaction and read. The only module that talks to Postgres."""
 
 from __future__ import annotations
 
@@ -31,22 +26,22 @@ from app.model import (
 
 @dataclass(frozen=True)
 class IngestResult:
-    pending: bool  # the item now waits for extraction
+    pending: bool
     dirty_topics: frozenset[str]
 
 
 @dataclass(frozen=True)
 class ExtractionCommit:
     applied: bool
-    still_pending: bool  # discarded as stale while the item still needs extraction: re-queue it
+    still_pending: bool
     dirty_topics: frozenset[str]
 
 
 @dataclass(frozen=True)
 class TopicState:
-    facts: tuple[Fact, ...]  # the topic's visible atomics, sorted by fact_key
-    summary_keys: tuple[str, ...] | None  # member_keys of the stored summary; None if there is none
-    gen: int  # the dirty row's gen; 0 if the topic is not dirty
+    facts: tuple[Fact, ...]
+    summary_keys: tuple[str, ...] | None
+    gen: int
 
 
 _ITEM = "user_id = $1 AND source_id = $2 AND item_id = $3"
@@ -60,7 +55,7 @@ RETURNING true
 """
 
 # The tombstone a user forget leaves for an item never seen: version 0, nothing applied, and
-# forgotten at 0, the version the reference records. kind is 'delete' because it has no content.
+# forgotten at 0, the version the reference records.
 _INSERT_TOMBSTONE = """
 INSERT INTO items (user_id, source_id, item_id, version, kind, content, forgotten_version, derived_version)
 VALUES ($1, $2, $3, 0, 'delete', NULL, 0, 0)
@@ -69,11 +64,8 @@ RETURNING true
 """
 
 
-# Visibility (spec, "Visibility (the read rule)"). Each read below is one statement built from
-# these pieces, so it sees one snapshot.
+# Each read below is one statement built from these pieces, so it sees one snapshot.
 
-# Live backers of user $1: a backer is live unless its source is disconnected. A missing
-# sources row reads as connected.
 _LIVE = """
 live AS (
     SELECT b.fact_key, b.source_id, b.item_id
@@ -82,7 +74,6 @@ live AS (
     WHERE b.user_id = $1 AND s.connected IS NOT FALSE
 )"""
 
-# Visible atomics of user $1, each with its live backers: an atomic is visible if it has one.
 _VISIBLE = """
 visible AS (
     SELECT a.id, a.topic, a.text, a.fact_key, a.embedding,
@@ -99,8 +90,6 @@ SELECT 'atomic' AS kind, v.id, v.topic, v.text, v.fact_key, v.embedding, v.item_
        '{}'::text[] AS members
 FROM visible v"""
 
-# A summary is visible if every one of its member_keys is a visible atomic. Its members are
-# those atomics, and its items are the union of their live backers.
 _SUMMARIES = """
 SELECT 'summary' AS kind, s.id, s.topic, s.text, NULL AS fact_key, s.embedding, u.item_sources, u.item_ids,
        ARRAY(SELECT v.id FROM visible v WHERE v.fact_key = ANY(s.member_keys) ORDER BY v.id) AS members
@@ -114,13 +103,11 @@ WHERE s.user_id = $1 AND s.member_keys <@ ARRAY(SELECT v.fact_key FROM visible v
 
 _WITH_VISIBLE = f"WITH {_LIVE}, {_VISIBLE}"
 _VISIBLE_MEMORIES = f"{_WITH_VISIBLE} {_ATOMICS} UNION ALL {_SUMMARIES} ORDER BY id"
-_ONE_MEMORY = {  # by ID prefix
+_ONE_MEMORY = {
     "mem_a_": f"{_WITH_VISIBLE} {_ATOMICS} WHERE v.id = $2",
     "mem_s_": f"{_WITH_VISIBLE} {_SUMMARIES} AND s.id = $2",
 }
 
-# Topic $2 of user $1 for consolidation: its visible atomics, its summary's member_keys and
-# its dirty gen.
 _LOAD_TOPIC = f"""
 WITH {_LIVE}
 SELECT coalesce(jsonb_agg(jsonb_build_object('fact_key', a.fact_key, 'topic', a.topic, 'text', a.text)), '[]')
@@ -164,12 +151,10 @@ def _load_facts(raw: str) -> list[Fact]:
 
 
 async def _lock_user(conn: asyncpg.Connection, user_id: str) -> None:
-    """Serialize every memory change of one user. Released at commit or rollback."""
     await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", user_id)
 
 
 async def _ensure_source(conn: asyncpg.Connection, user_id: str, source_id: str) -> None:
-    """Record the source as connected if it is new. Never overwrites an earlier disconnect."""
     await conn.execute(
         "INSERT INTO sources (user_id, source_id, connected) VALUES ($1, $2, true) ON CONFLICT DO NOTHING",
         user_id, source_id,
@@ -181,8 +166,6 @@ class Store:
         self.pool = pool
         self.policy = policy
 
-    # --- writes ---------------------------------------------------------------------------------
-
     async def ingest(self, event: Event) -> IngestResult:
         """POST /v1/events in one transaction. An upsert only stores the content (the item is
         then pending); a delete removes the item's facts now."""
@@ -190,8 +173,7 @@ class Store:
         is_delete = event.kind == "delete"
         async with self.pool.acquire() as conn, conn.transaction():
             if is_delete:
-                await _lock_user(conn, user_id)  # it changes memories: user lock before the item row
-            # A delete of an unknown item has no facts to remove; it is applied (derived) at once.
+                await _lock_user(conn, user_id)
             inserted = await conn.fetchval(
                 _INSERT_ITEM, *key, event.version, event.kind, event.content, event.version if is_delete else 0
             )
@@ -199,18 +181,14 @@ class Store:
                 await _ensure_source(conn, user_id, source_id)
                 return IngestResult(pending=not is_delete, dirty_topics=frozenset())
 
-            # The row exists (item rows are never deleted). Lock it and check the version.
             row = await conn.fetchrow(
                 f"SELECT version, forgotten_version, facts FROM items WHERE {_ITEM} FOR UPDATE", *key
             )
             action = decide_event(ItemState(row["version"], row["forgotten_version"]), event.version, self.policy)
             if action is Action.IGNORE:
                 return IngestResult(pending=False, dirty_topics=frozenset())
-            # APPLY, or RESTORE (clear the tombstone). A forgotten item has no applied facts left,
-            # so restoring it changes no memory by itself.
             await _ensure_source(conn, user_id, source_id)
             if not is_delete:
-                # The applied facts stay until this version is extracted (edits converge eventually).
                 await conn.execute(
                     f"UPDATE items SET version = $4, kind = 'upsert', content = $5, forgotten_version = NULL"
                     f" WHERE {_ITEM}",
@@ -235,13 +213,8 @@ class Store:
         user_id, source_id, item_id = key
         async with self.pool.acquire() as conn, conn.transaction():
             await _lock_user(conn, user_id)
-            # An item never seen gets a tombstone, so later events for it are judged by the
-            # redelete policy like those of any forgotten item.
             if await conn.fetchval(_INSERT_TOMBSTONE, *key):
                 return frozenset()
-            # Lock the row: a concurrent edit commits either before this reads the row (then
-            # forgotten_version = version below covers the edit's version) or after this commits
-            # (then it finds the tombstone).
             row = await conn.fetchrow(f"SELECT facts FROM items WHERE {_ITEM} FOR UPDATE", *key)
             dirty = await self._apply_facts(conn, user_id, source_id, item_id, _load_facts(row["facts"]), [])
             await conn.execute(
@@ -254,13 +227,10 @@ class Store:
 
         Item rows and their facts are kept: the read rule hides or shows the source's backers
         the moment this commits. Every topic with a backer in the source may change its visible
-        fact set, so it is marked dirty. Never locks item rows: ingest locks an item row and then
-        the sources row, so taking them in the other order here could deadlock.
+        fact set, so it is marked dirty.
         """
         async with self.pool.acquire() as conn, conn.transaction():
-            await _lock_user(conn, user_id)  # marking topics dirty needs it
-            # An upsert, so a disconnect before the source's first event sticks (ingest never
-            # overwrites this row).
+            await _lock_user(conn, user_id)
             await conn.execute(
                 "INSERT INTO sources (user_id, source_id, connected) VALUES ($1, $2, $3)"
                 " ON CONFLICT (user_id, source_id) DO UPDATE SET connected = excluded.connected",
@@ -300,8 +270,8 @@ class Store:
     async def commit_topic(
         self, user_id: str, topic: str, gen: int, keys: tuple[str, ...], summary_text: str | None
     ) -> bool:
-        """Spec, consolidation step 4: apply a consolidation built from the fact keys `keys` only
-        if they are still exactly the topic's visible facts; otherwise discard it (False).
+        """Apply a consolidation built from the fact keys `keys` only if they are still exactly
+        the topic's visible facts; otherwise discard it (False).
 
         Below MIN_FACTS the summary is deleted. A None `summary_text` keeps the stored summary,
         for when the fact set already matches it; if the stored summary was not built from
@@ -344,7 +314,6 @@ class Store:
         old: Sequence[Fact],
         new: Sequence[Fact],
     ) -> set[str]:
-        """Spec, "Applying a fact diff". Caller holds the user lock. Returns the topics touched."""
         removed, added = diff_facts(old, new)
         if removed:
             removed_keys = [f.fact_key for f in removed]
@@ -352,8 +321,7 @@ class Store:
                 f"DELETE FROM backers WHERE {_ITEM} AND fact_key = ANY($4::text[])",
                 user_id, source_id, item_id, removed_keys,
             )
-            # A separate statement, so it sees the backer rows deleted above. An atomic left with
-            # no backer at all is deleted, and so is any summary of its topic built from it.
+            # A separate statement, so it sees the backer rows deleted above.
             await conn.execute(
                 """
                 WITH orphans AS (
@@ -368,7 +336,6 @@ class Store:
                 user_id, removed_keys,
             )
         if added:
-            # The atomic may already exist (another item states the fact); then it keeps its row and ID.
             await conn.executemany(
                 "INSERT INTO atomics (user_id, fact_key, id, topic, text, embedding)"
                 " VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
@@ -386,7 +353,6 @@ class Store:
 
     @staticmethod
     async def _mark_dirty(conn: asyncpg.Connection, user_id: str, topics: Iterable[str]) -> None:
-        """Give each topic a fresh gen and set last_marked; first_marked is set only when the row is new."""
         await conn.execute(
             """
             INSERT INTO dirty_topics (user_id, topic, gen, first_marked, last_marked)
@@ -396,8 +362,6 @@ class Store:
             """,
             user_id, sorted(set(topics)),
         )
-
-    # --- work discovery -------------------------------------------------------------------------
 
     async def load_for_extraction(self, key: ItemKey) -> tuple[int, str] | None:
         """(version, content) of the item if it is pending, else None."""
@@ -415,10 +379,7 @@ class Store:
         return [tuple(r) for r in rows]
 
     async def load_topic(self, user_id: str, topic: str) -> TopicState:
-        """Spec, consolidation step 1, read as one snapshot."""
         return await _load_topic(self.pool, user_id, topic)
-
-    # --- reads ----------------------------------------------------------------------------------
 
     async def visible_memories(self, user_id: str) -> list[Memory]:
         """Every visible memory of the user, atomics and summaries, ordered by id."""

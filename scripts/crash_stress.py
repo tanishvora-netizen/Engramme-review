@@ -1,11 +1,5 @@
 """A heavier `crash` scenario than the public one, built from the harness's own pieces.
 
-The public `crash` scenario sends about 500 events, which the service finishes before the first
-kill, so its restarts find little work to recover. This one sends about 7,000 events (2,400
-items, up to 3 versions each, duplicates), then deletes and a disconnect and reconnect, while
-it SIGKILLs the app six times, so each restart finds over a thousand items still pending. Then
-it checks convergence against the harness's reference model, exactly as `crash` does.
-
 It imports the starter kit's harness, so it needs a virtual environment with the kit installed.
 Create the one the README describes, from the repo root, with Python 3.12 or newer:
 
@@ -61,7 +55,7 @@ def crash_stress(run: Run) -> None:
                 kills[0] += 1
                 time.sleep(0.3)
                 run.ctx.procs.start()
-        except Exception as exc:  # reported as a problem once the thread is joined
+        except Exception as exc:
             killer_errors.append(exc)
 
     killer_thread = threading.Thread(target=killer)
@@ -85,7 +79,7 @@ def crash_stress(run: Run) -> None:
             run.problem(f"the kill thread failed after {kills[0]} of {KILLS} kills: {exc!r}")
     run.metrics["kills"] = str(kills[0])
     if killer_errors:
-        return  # the app may be down, and the run did not do what it claims
+        return
     if not run.service.wait_healthy(120):
         run.problem("the service did not become healthy within 120s of the last restart")
         return
@@ -95,7 +89,7 @@ def crash_stress(run: Run) -> None:
 def main() -> int:
     seed = int(sys.argv[1]) if len(sys.argv) > 1 else 7
     procs = ProcessControl(".")
-    if procs.unavailable_reason():  # without kill and start commands, the one reason is no docker
+    if procs.unavailable_reason():
         print("error: docker was not found; this script kills and restarts the app with docker compose", file=sys.stderr)
         return 2
     ctx = Context(

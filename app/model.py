@@ -8,11 +8,11 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Literal
 
-ItemKey = tuple[str, str, str]  # (user_id, source_id, item_id)
+ItemKey = tuple[str, str, str]
 
 PERMANENT = "permanent"
 RESTORES = "newer_version_restores"
-MIN_FACTS = 3  # a topic gets a summary only with at least this many visible atomics
+MIN_FACTS = 3
 
 EVENT_KINDS = ("upsert", "delete")
 MAX_VERSION = 2**63 - 1  # the largest Postgres BIGINT
@@ -47,7 +47,7 @@ class Event:
             check_id(field, value)
             ids.append(value)
         version = body.get("version")
-        # bool is a subclass of int, so check the exact type. Versions are stored as BIGINT.
+        # bool is a subclass of int, so check the exact type.
         if type(version) is not int or not 0 < version <= MAX_VERSION:
             raise ValueError(f"version must be an integer from 1 to {MAX_VERSION}")
         kind = body.get("kind")
@@ -97,21 +97,18 @@ class Fact:
 
 @dataclass(frozen=True)
 class ItemState:
-    version: int  # newest accepted version (0 for a forget of an item never seen)
-    forgotten_version: int | None  # user-delete tombstone; None = not forgotten
+    version: int
+    forgotten_version: int | None
 
 
 class Action(Enum):
-    IGNORE = "ignore"  # duplicate, stale, or blocked by a tombstone
+    IGNORE = "ignore"
     APPLY = "apply"
-    RESTORE = "restore"  # apply and clear the tombstone
+    RESTORE = "restore"
 
 
 def decide_event(current: ItemState | None, version: int, policy: str) -> Action:
-    """What to do with an event at `version` for an item in state `current`.
-
-    Mirrors harness_lib.reference.Reference.apply_event.
-    """
+    """Mirrors harness_lib.reference.Reference.apply_event."""
     if current is None:
         return Action.APPLY
     if version <= current.version:
@@ -156,9 +153,9 @@ class Memory:
     kind: Literal["atomic", "summary"]
     topic: str
     text: str
-    fact_key: str | None  # atomics only
-    items: tuple[tuple[str, str], ...]  # live (source_id, item_id) backers
-    members: tuple[str, ...]  # summaries only: atomic memory IDs
+    fact_key: str | None
+    items: tuple[tuple[str, str], ...]
+    members: tuple[str, ...]
     embedding: tuple[float, ...]
 
     def to_json(self, score: float | None = None) -> dict:

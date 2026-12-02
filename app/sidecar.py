@@ -1,8 +1,4 @@
-"""Async client for the memkit sidecar's extract and consolidate calls.
-
-The client never retries. It sorts every failure into RetryableError (try again after
-backoff_delay) or InvalidRequestError (the same call will fail again); the engine retries.
-"""
+"""Async client for the memkit sidecar's extract and consolidate calls."""
 
 from __future__ import annotations
 
@@ -14,7 +10,7 @@ import aiohttp
 
 from app.model import Fact
 
-CONNECTION_LIMIT = 64  # above the sidecar's 20 slots, so the engine's own limit is the one that binds
+CONNECTION_LIMIT = 64
 
 
 class RetryableError(Exception):
@@ -37,7 +33,7 @@ class SidecarClient:
     def __init__(self, base_url: str, timeout_s: float = 30.0):
         self._base_url = base_url.rstrip("/")
         self._timeout = aiohttp.ClientTimeout(total=timeout_s)
-        self._session: aiohttp.ClientSession | None = None  # created on first call, inside the loop
+        self._session: aiohttp.ClientSession | None = None
 
     async def extract(self, content: str) -> list[Fact]:
         body = await self._post("/v1/extract", {"content": content})
@@ -61,8 +57,6 @@ class SidecarClient:
             self._session = None
 
     async def _post(self, path: str, payload: dict) -> dict:
-        """The JSON object of a 200 reply. A 200 whose body is not a JSON object is retryable:
-        the call is deterministic, so a garbled reply was a transport fault."""
         if self._session is None:
             # force_close: a fresh connection per call. The kit's sidecar (http.server) sends a
             # reply's headers and body in two writes with Nagle on. On a reused connection Linux
@@ -77,7 +71,7 @@ class SidecarClient:
                 if resp.status == 200:
                     try:
                         body = await resp.json(content_type=None)
-                    except ValueError as exc:  # not JSON, or not UTF-8
+                    except ValueError as exc:
                         raise RetryableError(f"{path}: response is not JSON: {exc}") from exc
                     if not isinstance(body, dict):
                         raise RetryableError(f"{path}: response is not a JSON object: {body!r:.200}")
