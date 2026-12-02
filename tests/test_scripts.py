@@ -46,6 +46,15 @@ def test_load_verdict_fails_when_main_ingest_has_no_recall_samples(capsys):
     assert "FAIL" in floor_line(capsys.readouterr().out, "main ingest (not gated, n=0)")
 
 
+@pytest.mark.parametrize("p95_s,passed", [(4.9, True), (5.1, False)])
+def test_load_verdict_gates_live_probes_sent_during_the_main_ingest(capsys, p95_s, passed):
+    results = load_results({"main ingest": 500, "backfill": 500, "whole run": 1000})
+    results["main"]["live_probes"] = {"p95_s": p95_s}
+    assert verdict(results) is passed
+    line = floor_line(capsys.readouterr().out, "live events recallable during the main ingest")
+    assert ("PASS" if passed else "FAIL") in line
+
+
 class AppNeverRestarted:
     def __init__(self):
         self.released = threading.Event()

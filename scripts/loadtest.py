@@ -17,6 +17,13 @@ The run, with fresh user IDs every time:
    does. Then drain again and check both users.
 4. Checks at full scale: exact-fact recall hits, list pagination cost, the heavy user's reads.
 
+With --probes-during-main, `probes` live events also go out during the main ingest, starting
+`probe_start_s` in, the same way as in step 3. They go to two extra users that get no other
+items, so each probe's (user, source) queue holds only probes. They measure how long a live event
+waits while the ingest is spread over every user and source, not concentrated in one backfill.
+--rate paces the main ingest at that many events/s; without it the writers send as fast as they
+can.
+
 A separate process samples recall at `recall_rate` requests/s from the first event to the end
 of step 3. It is open loop (a slow reply does not delay the next request), and it is not the
 process that sends events, so the sender's CPU use cannot inflate the read latencies.
@@ -40,6 +47,7 @@ import sys
 import time
 import urllib.parse
 from collections import Counter
+from dataclasses import dataclass, field
 from typing import Iterable
 
 import aiohttp
@@ -106,12 +114,19 @@ class Writer:
             await asyncio.sleep(delay * (0.5 + random.random()))
             delay = min(2 * delay, 2.0)
 
-    async def send_all(self, events: Iterable[Event], concurrency: int, stop_at: float | None = None) -> list[Event]:
-        it = iter(events)
+    async def send_all(
+        self, events: Iterable[Event], concurrency: int, stop_at: float | None = None, rate: float | None = None
+    ) -> list[Event]:
+        """Send `events` with `concurrency` workers; with `rate`, event i goes out no earlier than
+        i / rate seconds after the start."""
+        it = enumerate(events)
+        start = time.monotonic()
         acked: list[Event] = []
 
         async def worker() -> None:
-            for event in it:
+            for i, event in it:
+                if rate:
+                    await asyncio.sleep(max(0.0, start + i / rate - time.monotonic()))
                 if stop_at is not None and time.monotonic() >= stop_at:
                     return
                 if await self.send(event):
@@ -171,6 +186,18 @@ async def _sample_recall(base_url: str, rate: float, queries: dict[str, list[str
     return samples, skipped
 
 
+@dataclass
+class Probes:
+    """Live probes sent by LoadTest.start_probes. `latencies` fills in as the polls find them."""
+
+    users: tuple[str, str]
+    events: list[Event] = field(default_factory=list)
+    sent: list[tuple[int, str, float, int]] = field(default_factory=list)  # (index, user, acked at, unextracted)
+    latencies: dict[int, float] = field(default_factory=dict)  # by probe index
+    found: list[tuple[float, int]] = field(default_factory=list)  # (at, unextracted then)
+    polls: list[asyncio.Task] = field(default_factory=list)
+
+
 class LoadTest:
     def __init__(self, args: argparse.Namespace):
         self.args = args
@@ -184,6 +211,10 @@ class LoadTest:
         self.users = [self.workload.user_id(i) for i in range(args.users)]
         self.pools = {u: self.workload.fact_pool(args.topics, args.facts_per_topic) for u in self.users}
         self.items: dict[str, dict[ItemKey, str]] = {u: {} for u in self.users}
+        self.probe_users: list[str] = []
+        if args.probes_during_main:
+            self.probe_users = [self.workload.user_id(args.users + i) for i in range(2)]
+            self.items.update({u: {} for u in self.probe_users})
         self.expected: dict[str, object] = {}
         self.phases: list[tuple[str, float, float]] = []
         self.stats: list[tuple[float, dict]] = []
@@ -377,14 +408,31 @@ class LoadTest:
 
             cpu0, t0 = time.process_time(), time.monotonic()
             stop_at = t0 + args.duration_s if args.duration_s else None
-            acked = await writer.send_all(main, args.concurrency, stop_at)
+            sender = asyncio.create_task(writer.send_all(main, args.concurrency, stop_at, args.rate))
+            probes = None
+            if self.probe_users:
+                await asyncio.sleep(args.probe_start_s)
+                probes = await self.start_probes(writer, rsession, tuple(self.probe_users), amount=8_000_000)
+            acked = await sender
             t1 = time.monotonic()
             self.record(acked)
             self.phases.append(("main ingest", t0, t1))
             self.out["main"] = self.ingest_summary("main ingest", writer.acks, t0, t1, len(acked),
                                                    cpu_s=time.process_time() - cpu0)
 
-            self.out["main"].update(await self.drain_and_converge(rsession, "main", self.users, t0, t1, len(acked)))
+            last_write, n_events = t1, len(acked)
+            if probes:
+                self.record(probes.events)
+                last_write = max([t1] + [at for _, _, at, _ in probes.sent])
+                n_events += len(probes.events)
+            converge = self.drain_and_converge(rsession, "main", self.users + self.probe_users, t0, last_write,
+                                               n_events)
+            if probes:
+                converged, _ = await asyncio.gather(converge, asyncio.gather(*probes.polls))
+                self.out["main"]["live_probes"] = self.probe_summary("main", probes, t0)
+            else:
+                converged = await converge
+            self.out["main"].update(converged)
             t2 = time.monotonic()
             self.phases.append(("main drain", t1, t2))
 
@@ -427,9 +475,67 @@ class LoadTest:
         return {"events": n, "seconds": span, "events_per_s": rate, "windows_per_s": windows,
                 "sender_cpu_s": cpu_s}
 
+    async def start_probes(self, writer: Writer, rsession, users: tuple[str, str], amount: int) -> Probes:
+        """Send `probes` live events 0.5 s apart, alternating `users`, each a new gmail item with a
+        unique fact, as the harness's backfill scenario does. Each is polled with recall from its
+        acknowledgement, then every 0.25 s, until its fact shows up. Returns once the last probe is
+        sent; the polls go on in `Probes.polls`."""
+        wl = self.workload
+        probes = Probes(users=users)
+
+        async def poll(i: int, user: str, fact: str, acked_at: float) -> None:
+            while time.monotonic() - acked_at < PROBE_TIMEOUT_S:
+                try:
+                    results, _, _ = await self.recall(rsession, user, fact)
+                except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError):
+                    results = []
+                if any(fact in facts_in_text(str(m.get("text", ""))) for m in results):
+                    probes.latencies[i] = time.monotonic() - acked_at
+                    acked_so_far = len(writer.acks)
+                    try:
+                        _, stats = await self.http_json(rsession, "GET", self.sidecar_url + "/admin/stats")
+                        probes.found.append((time.monotonic(), acked_so_far - stats["extract_completed"]))
+                    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError):
+                        pass
+                    return
+                await asyncio.sleep(0.25)
+            probes.latencies[i] = PROBE_TIMEOUT_S
+
+        for i in range(self.args.probes):
+            user = users[i % 2]
+            fact = wl.fact("project", self.rng.choice(PROJECTS), amount=amount + i)
+            event = wl.upsert(wl.new_item_key(user, "gmail"), 1, [fact])
+            if await writer.send(event):
+                acked_at = time.monotonic()
+                probes.events.append(event)
+                # The sidecar's counters are polled once a second, so this backlog lags by up to 1 s.
+                probes.sent.append((i, user, acked_at, len(writer.acks) - self.latest("extract_completed")))
+                probes.polls.append(asyncio.create_task(poll(i, user, fact, acked_at)))
+            await asyncio.sleep(0.5)
+        return probes
+
+    def probe_summary(self, label: str, probes: Probes, phase_t0: float) -> dict:
+        """Call once every poll has ended."""
+        latencies = [probes.latencies[i] for i, *_ in probes.sent]
+        by_user = {u: sorted(probes.latencies[i] for i, user, *_ in probes.sent if user == u) for u in probes.users}
+        last_found = max(probes.found, default=(math.nan, -1))
+        out = {
+            "latencies_s": sorted(latencies), "by_user_s": by_user,
+            "p50_s": pct(latencies, 50), "p95_s": pct(latencies, 95), "max_s": max(latencies, default=math.nan),
+            "in_send_order": [{"user": user, "acked_s": at - phase_t0, "latency_s": probes.latencies[i],
+                               "unextracted_at_ack": backlog} for i, user, at, backlog in probes.sent],
+            "last_found_s": last_found[0] - phase_t0, "unextracted_when_last_found": last_found[1],
+        }
+        print(f"[{label}] live probes: {len(latencies)} recallable after p50 {out['p50_s']:.2f} s, "
+              f"p95 {out['p95_s']:.2f} s, max {out['max_s']:.2f} s", flush=True)
+        print(f"[{label}] live probes in send order, as acknowledged s into the phase -> s to recallable "
+              f"(acknowledged items not yet extracted at the ack): "
+              + ", ".join(f"{p['acked_s']:.1f}->{p['latency_s']:.2f} ({p['unextracted_at_ack']})"
+                          for p in out["in_send_order"]), flush=True)
+        return out
+
     async def backfill_phase(self, writer: Writer, rsession, backfill: list[Event], heavy: str, other: str) -> dict:
         args = self.args
-        wl = self.workload
         n_before = len(writer.acks)
         t0 = time.monotonic()
         sent_at: list[float] = []
@@ -441,64 +547,28 @@ class LoadTest:
 
         sender = asyncio.create_task(send_backfill())
         await asyncio.sleep(1.0)
-        latencies: list[float] = []
-        by_user: dict[str, list[float]] = {heavy: [], other: []}
-        polls: list[asyncio.Task] = []
-        probe_events: list[Event] = []
-        found: list[tuple[float, int]] = []
-        last_probe_ack = t0
-
-        async def poll(user: str, fact: str, acked_at: float) -> None:
-            while time.monotonic() - acked_at < PROBE_TIMEOUT_S:
-                try:
-                    results, _, _ = await self.recall(rsession, user, fact)
-                except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError):
-                    results = []
-                if any(fact in facts_in_text(str(m.get("text", ""))) for m in results):
-                    latencies.append(time.monotonic() - acked_at)
-                    by_user[user].append(latencies[-1])
-                    acked_so_far = len(writer.acks)
-                    try:
-                        _, stats = await self.http_json(rsession, "GET", self.sidecar_url + "/admin/stats")
-                        found.append((time.monotonic(), acked_so_far - stats["extract_completed"]))
-                    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError):
-                        pass
-                    return
-                await asyncio.sleep(0.25)
-            latencies.append(PROBE_TIMEOUT_S)
-            by_user[user].append(PROBE_TIMEOUT_S)
-
-        for i in range(args.probes):
-            user = heavy if i % 2 == 0 else other
-            fact = wl.fact("project", self.rng.choice(PROJECTS), amount=9_000_000 + i)
-            event = wl.upsert(wl.new_item_key(user, "gmail"), 1, [fact])
-            if await writer.send(event):
-                last_probe_ack = time.monotonic()
-                probe_events.append(event)
-                polls.append(asyncio.create_task(poll(user, fact, last_probe_ack)))
-            await asyncio.sleep(0.5)
+        probes = await self.start_probes(writer, rsession, (heavy, other), amount=9_000_000)
         acked = await sender
-        await asyncio.gather(*polls)
+        await asyncio.gather(*probes.polls)
         t1 = time.monotonic()
         self.record(acked)
-        self.record(probe_events)
+        self.record(probes.events)
         self.phases.append(("backfill", t0, t1))
         summary = self.ingest_summary("backfill sends", writer.acks[n_before:], t0, sent_at[0], len(acked),
                                       cpu_s=math.nan)
-        summary["live_latencies_s"] = sorted(latencies)
-        summary["live_latencies_by_user_s"] = {"backfill user": sorted(by_user[heavy]),
-                                               "other user": sorted(by_user[other])}
-        summary["live_p50_s"], summary["live_p95_s"] = pct(latencies, 50), pct(latencies, 95)
-        last_found = max(found, default=(math.nan, -1))
-        summary["unextracted_when_last_probe_found"] = last_found[1]
-        print(f"[backfill] live probes: {len(latencies)} recallable after p50 {summary['live_p50_s']:.2f} s, "
-              f"p95 {summary['live_p95_s']:.2f} s, max {max(latencies):.2f} s; the last probe was acknowledged "
-              f"{last_probe_ack - t0:.1f} s into the backfill, whose sends took {sent_at[0] - t0:.1f} s; "
-              f"when the last probe was found ({last_found[0] - t0:.1f} s in), {last_found[1]} acknowledged "
-              f"items were not yet extracted", flush=True)
+        live = self.probe_summary("backfill", probes, t0)
+        summary["live_latencies_s"] = live["latencies_s"]
+        summary["live_latencies_by_user_s"] = {"backfill user": live["by_user_s"][heavy],
+                                               "other user": live["by_user_s"][other]}
+        summary["live_p50_s"], summary["live_p95_s"] = live["p50_s"], live["p95_s"]
+        summary["unextracted_when_last_probe_found"] = live["unextracted_when_last_found"]
+        last_probe_ack = probes.sent[-1][2] if probes.sent else t0
+        print(f"[backfill] the last probe was acknowledged {last_probe_ack - t0:.1f} s into the backfill, whose "
+              f"sends took {sent_at[0] - t0:.1f} s; when the last probe was found ({live['last_found_s']:.1f} s in), "
+              f"{live['unextracted_when_last_found']} acknowledged items were not yet extracted", flush=True)
         last_write = max(sent_at[0], last_probe_ack)
         summary.update(await self.drain_and_converge(rsession, "backfill", [heavy, other], t0, last_write,
-                                                     len(acked) + len(probe_events)))
+                                                     len(acked) + len(probes.events)))
         self.phases.append(("backfill drain", t1, time.monotonic()))
         return summary
 
@@ -601,6 +671,12 @@ def main() -> int:
     parser.add_argument("--duration-s", type=float, default=None, help="stop the main ingest after this long")
     parser.add_argument("--backfill-items", type=int, default=20_000)
     parser.add_argument("--probes", type=int, default=20)
+    parser.add_argument("--probes-during-main", action="store_true",
+                        help="also send the live probes during the main ingest, to two users with no other items")
+    parser.add_argument("--probe-start-s", type=float, default=1.0,
+                        help="with --probes-during-main, how far into the main ingest the probes start")
+    parser.add_argument("--rate", type=float, default=None,
+                        help="pace the main ingest at this many events/s (default: as fast as the writers go)")
     parser.add_argument("--recall-rate", type=float, default=20.0, help="recall requests per second, throughout")
     parser.add_argument("--topics", type=int, default=10, help="topics per user (fact pool)")
     parser.add_argument("--facts-per-topic", type=int, default=40, help="facts per topic (fact pool)")
@@ -642,6 +718,10 @@ def verdict(results: dict) -> bool:
         (f"main ingest converged after {main['converged_s']:.0f} s (deadline {main['deadline_s']:.0f} s)",
          main["converged"]),
     ]
+    probes = main.get("live_probes")
+    if probes:
+        checks.append((f"live events recallable during the main ingest, p95 {probes['p95_s']:.2f} s (floor 5 s)",
+                       probes["p95_s"] <= 5.0))
     if backfill:
         checks += [
             (f"live events recallable during the backfill, p95 {backfill['live_p95_s']:.2f} s (floor 5 s)",
