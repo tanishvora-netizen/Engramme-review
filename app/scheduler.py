@@ -1,5 +1,6 @@
 """Decides which sidecar call runs next. Pure bookkeeping: no I/O, no asyncio, and no clock
-(callers pass `now`)."""
+(callers pass `now`). A queue gets one `live` turn when it becomes non-empty and then drains in
+`bulk`, so live events never wait a round of every backlogged queue."""
 
 from __future__ import annotations
 
@@ -11,7 +12,6 @@ from typing import Any
 
 from app.model import ItemKey
 
-QueueId = tuple[str, str]
 TopicKey = tuple[str, str]
 
 
@@ -36,7 +36,10 @@ class _Marks:
 
 
 class Scheduler:
-    BULK_THRESHOLD = 32
+    """A (user, source) queue sits in `live` until its first turn after it becomes non-empty. If it
+    still holds items, it then waits at the back of `bulk` until it empties, so a backlog spread over
+    many queues shares the `bulk` turns instead of delaying live events."""
+
     QUIET_S = 0.5
     MAX_WAIT_S = 5.0
     CYCLE = ("live", "live", "live", "bulk", "bulk", "consolidate")
@@ -143,20 +146,11 @@ class Scheduler:
         else:
             queue.append(key)
         self._queued.add(key)
-        self._update_lane(queue_id)
-
-    def _update_lane(self, queue_id: QueueId) -> None:
-        live, bulk = self._lanes["live"], self._lanes["bulk"]
-        if queue_id in live and len(live[queue_id]) > self.BULK_THRESHOLD:
-            bulk[queue_id] = live.pop(queue_id)
-        elif queue_id in bulk and len(bulk[queue_id]) <= self.BULK_THRESHOLD:
-            live[queue_id] = bulk.pop(queue_id)
 
     def _take_item(self, lane: str) -> ExtractJob | None:
         if not self._lanes[lane]:
             return None
-        queue_id, key = _take_turn(self._lanes[lane])
-        self._update_lane(queue_id)
+        _, key = _take_turn(self._lanes[lane], rejoin=self._lanes["bulk"])
         self._queued.remove(key)
         self._running_items.add(key)
         return ExtractJob(key)
@@ -164,7 +158,7 @@ class Scheduler:
     def _take_topic(self, now: float) -> ConsolidateJob | None:
         lane = self._lanes["consolidate"]
         while lane:
-            user_id, topic = _take_turn(lane)
+            user_id, topic = _take_turn(lane, rejoin=lane)
             key = (user_id, topic)
             # A topic marked again since it joined the lane is dropped here; that mark's timer adds it back.
             if self._is_ready(key, now):
@@ -191,9 +185,10 @@ class Scheduler:
         return key in self._dirty and key not in self._running_topics and self._ready_at(key) <= at
 
 
-def _take_turn(lane: OrderedDict) -> tuple[Any, Any]:
+def _take_turn(lane: OrderedDict, rejoin: OrderedDict) -> tuple[Any, Any]:
+    """Pop the head of the first queue in `lane`. A queue that still holds items goes to the back of `rejoin`."""
     queue_id, queue = lane.popitem(last=False)
     head = queue.popleft()
     if queue:
-        lane[queue_id] = queue
+        rejoin[queue_id] = queue
     return queue_id, head

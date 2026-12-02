@@ -49,8 +49,8 @@ def test_summaries_get_one_call_in_six_while_only_a_backfill_waits():
 def test_live_keeps_three_calls_in_six_beside_a_backfill():
     s = Scheduler()
     for i in range(1000): s.add_item(("u1", "bulk", f"b{i}"))
-    for q in range(50):
-        for i in range(20): s.add_item(("u2", f"live{q}", f"l{q}-{i}"))
+    s.next_job(0.0)  # The backfill's first turn moves it to bulk.
+    for q in range(500): s.add_item(("u2", f"live{q}", f"l{q}"))
     picks = _source_or_consolidate([s.next_job(0.0) for _ in range(600)])
     live = sum(source.startswith("live") for source in picks)
     assert live == 400 and picks.count("bulk") == 200
@@ -104,14 +104,65 @@ def test_topics_take_turns_across_users():
                     ConsolidateJob("ua", "a2"), ConsolidateJob("ua", "a3")]
 
 
-def test_queue_changes_lane_at_threshold():
+def test_queue_still_holding_items_after_its_first_turn_waits_in_bulk():
     s = Scheduler()
-    for i in range(32): s.add_item(("u1", "small", f"s{i}"))
-    for i in range(33): s.add_item(("u2", "big", f"b{i}"))
-    small = [ExtractJob(("u1", "small", f"s{i}")) for i in range(5)]
-    big = [ExtractJob(("u2", "big", f"b{i}")) for i in range(3)]
-    jobs = [s.next_job(0.0) for _ in range(8)]
-    assert jobs == [small[0], small[1], small[2], big[0], small[3], big[1], small[4], big[2]]
+    for i in range(2): s.add_item(("u1", "gdrive", f"a{i}"))
+    assert s.next_job(0.0) == ExtractJob(("u1", "gdrive", "a0"))
+    for q in range(3): s.add_item(("u2", f"src{q}", "new"))
+    new = [ExtractJob(("u2", f"src{q}", "new")) for q in range(3)]
+    jobs = [s.next_job(0.0) for _ in range(4)]
+    assert jobs == [new[0], new[1], ExtractJob(("u1", "gdrive", "a1")), new[2]]
+
+
+def _gmail_emptied_in_bulk_beside_a_backfill() -> Scheduler:
+    """The next call is a consolidate slot with no topic, which tries live before bulk."""
+    s = Scheduler()
+    for i in range(100): s.add_item(("u1", "gdrive", f"b{i}"))
+    for i in range(2): s.add_item(("u2", "gmail", f"m{i}"))
+    jobs = [s.next_job(0.0) for _ in range(5)]
+    assert [j.key[2] for j in jobs] == ["b0", "m0", "b1", "m1", "b2"]
+    return s
+
+
+def test_queue_that_empties_and_gets_an_item_is_back_in_live():
+    s = _gmail_emptied_in_bulk_beside_a_backfill()
+    s.add_item(("u2", "gmail", "m2"))
+    assert s.next_job(0.0) == ExtractJob(("u2", "gmail", "m2"))
+
+
+def test_requeue_front_on_an_emptied_queue_puts_it_in_live():
+    s = _gmail_emptied_in_bulk_beside_a_backfill()
+    s.requeue_front(ExtractJob(("u2", "gmail", "m1")), 0.0)
+    assert s.next_job(0.0) == ExtractJob(("u2", "gmail", "m1"))
+
+
+def test_live_event_overtakes_a_wide_backlog_as_it_drains():
+    s = Scheduler()
+    for q in range(1000):
+        for i in range(40): s.add_item((f"u{q}", "gdrive", f"i{i}"))
+    left = [40] * 1000
+    above_ten = 1000
+    while above_ten:
+        job = s.next_job(0.0)
+        q = int(job.key[0][1:])
+        left[q] -= 1
+        above_ten -= left[q] == 10
+        s.done(job)
+    probe = ExtractJob(("probe", "gmail", "p"))
+    s.add_item(probe.key)
+    assert probe in [s.next_job(0.0) for _ in range(6)]
+
+
+def test_live_event_waits_one_live_turn_per_queue_that_became_active_before_it():
+    s = Scheduler()
+    for i in range(1000): s.add_item(("u0", "gdrive", f"b{i}"))
+    s.next_job(0.0)  # The backfill's first turn moves it to bulk.
+    for q in range(1, 101): s.add_item((f"u{q}", "gmail", "e"))
+    probe = ExtractJob(("probe", "gmail", "p"))
+    s.add_item(probe.key)
+    jobs = [s.next_job(0.0) for _ in range(300)]
+    new = [ExtractJob((f"u{q}", "gmail", "e")) for q in range(1, 101)]
+    assert [j for j in jobs if j.key[0] != "u0"] == new + [probe]
 
 
 def test_add_item_is_a_no_op_when_queued():
