@@ -1,0 +1,11 @@
+# Keep the app image's build context to what the Dockerfile copies.
+.git
+.venv
+.pytest_cache
+**/__pycache__
+**/*.pyc
+**/*.egg-info
+**/node_modules
+docs
+tests
+scripts

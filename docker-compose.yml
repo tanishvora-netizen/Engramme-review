@@ -1,0 +1,42 @@
+# `docker compose up` starts the whole stack. The harness's crash scenario SIGKILLs every
+# container without the label takehome.persistent=true (here only `app`), then runs
+# `docker compose up -d`; the app reconnects to Postgres and requeues pending work on start.
+services:
+  memkit:
+    build: ./starter-kit
+    ports:
+      - "7070:7070"
+    labels:
+      takehome.persistent: "true"
+
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: takehome
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP: during first-time init the entrypoint runs a temporary server on the Unix
+      # socket only, which must not count as ready.
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "localhost"]
+      interval: 1s
+      timeout: 5s
+      retries: 120
+    labels:
+      takehome.persistent: "true"
+
+  app:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      DATABASE_URL: postgres://postgres:takehome@db:5432/postgres
+      MEMKIT_URL: http://memkit:7070
+    depends_on:
+      db:
+        condition: service_healthy
+      memkit:
+        condition: service_started
+
+volumes:
+  db-data:
