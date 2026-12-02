@@ -41,6 +41,7 @@ class Event:
             value = body.get(field)
             if not isinstance(value, str) or not value:
                 raise ValueError(f"{field} must be a non-empty string")
+            check_storable(field, value)
             ids.append(value)
         version = body.get("version")
         # bool is a subclass of int, so check the exact type. Versions are stored as BIGINT.
@@ -54,7 +55,19 @@ class Event:
             content = body.get("content")
             if not isinstance(content, str):
                 raise ValueError("content must be a string for an upsert")
+            check_storable("content", content)
         return cls(*ids, version=version, kind=kind, content=content)
+
+
+def check_storable(field: str, value: str) -> None:
+    """Raise ValueError if Postgres text cannot hold `value`: it has a NUL character, or a lone
+    surrogate (which JSON can carry as an escape, but UTF-8 cannot encode)."""
+    if "\x00" in value:
+        raise ValueError(f"{field} must not contain NUL characters")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"{field} must not contain lone surrogates") from None
 
 
 @dataclass(frozen=True)

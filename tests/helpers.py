@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import random
 
 import aiohttp
@@ -14,6 +15,8 @@ from memkit import core
 
 from app.model import Event, Fact, ItemKey, Memory
 from app.store import TopicState
+
+TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "postgres://postgres:test@localhost:5433/postgres")
 
 # Topic project:atlas and four of its facts.
 ATLAS = "project:atlas"

@@ -8,7 +8,9 @@ import urllib.request
 
 import asyncpg
 import pytest
+from aiohttp.test_utils import TestClient, TestServer
 
+from app.api import AppState, build_app
 from app.db import create_pool, ensure_schema
 from app.engine import Engine
 from app.model import PERMANENT, RESTORES
@@ -16,9 +18,7 @@ from app.scheduler import Scheduler
 from app.sidecar import SidecarClient
 from app.store import Store
 from memkit.sidecar import DEFAULT_CONFIG
-from tests.helpers import admin_config, running
-
-TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "postgres://postgres:test@localhost:5433/postgres")
+from tests.helpers import TEST_DATABASE_URL, admin_config, running
 
 
 @pytest.fixture
@@ -95,3 +95,17 @@ async def engine(store, sidecar_url):
             yield engine
     finally:
         await sidecar.close()
+
+
+@pytest.fixture
+async def client(store, engine):
+    """An HTTP test client on the API, wired to the test store and the running engine, ready for traffic."""
+    async with TestClient(TestServer(build_app(AppState(store, engine, ready=True)))) as c:
+        yield c
+
+
+@pytest.fixture
+async def unready_client():
+    """An HTTP test client on the API as it is before startup finishes: no store, no engine, not ready."""
+    async with TestClient(TestServer(build_app(AppState()))) as c:
+        yield c

@@ -31,6 +31,20 @@ def test_parse_rejects(patch):
         Event.parse(body)
 
 
+@pytest.mark.parametrize("patch", [{"content": "a\x00b"}, {"content": "lone \ud800 surrogate"},
+    {"user_id": "u\x00"}, {"source_id": "\udfff"}, {"item_id": "i-\ud83d"}])
+def test_parse_rejects_text_postgres_cannot_store(patch):   # R11: NUL and lone surrogates are a 400, not a DB error
+    body = {"user_id": "u1", "source_id": "s", "item_id": "i", "version": 1, "kind": "upsert", "content": "x"} | patch
+    with pytest.raises(ValueError):
+        Event.parse(body)
+
+
+def test_parse_accepts_any_other_unicode():
+    body = {"user_id": "u-é", "source_id": "s", "item_id": "i", "version": 1, "kind": "upsert",
+            "content": "Ana \U0001f469\u200d\U0001f4bb \u2028 tab\there"}
+    assert Event.parse(body).content == "Ana \U0001f469\u200d\U0001f4bb \u2028 tab\there"
+
+
 def test_parse_accepts_the_largest_bigint_version():   # R6: versions are stored as BIGINT
     body = {"user_id": "u1", "source_id": "s", "item_id": "i", "version": 2**63 - 1, "kind": "upsert", "content": "x"}
     assert Event.parse(body).version == 2**63 - 1
