@@ -180,7 +180,17 @@ Each `next_job` call takes the next slot of the cycle `live`, `live`, `live`, `b
 | `bulk` | `bulk`, `live`, `consolidate` |
 | `consolidate` | `consolidate`, `live`, `bulk` |
 
-No slot idles while any lane has work. `bulk` keeps two turns in six while live work arrives, so a backfill never starves. A live event from another source waits a few calls, never for the whole backfill. It waits for a slot to free, for the other non-empty `live` queues ahead of it, and for the `bulk` turns in between. Only the `consolidate` slot tries `consolidate` before an extraction lane. So while any item waits, summaries get at most one turn in six, and at least one when a topic is ready.
+No slot idles while any lane has work. `bulk` keeps two turns in six while live work arrives, so a backfill never starves. Only the `consolidate` slot tries `consolidate` before an extraction lane. So while any item waits, summaries get at most one turn in six, and at least one when a topic is ready.
+
+### How long a live event waits
+
+A live event waits for a slot to free, then for one turn of every other non-empty `live` queue, and for the `bulk` and `consolidate` turns in between. A queue that becomes non-empty joins the back of the lane, and a queue serves one item per turn, so a second event in the same queue waits a further round. A retried call goes back to the front of its queue, but a queue it left empty rejoins the back of the lane. The wait therefore grows with the number of non-empty queues of 32 items or fewer, not with the size of a backfill. [verification.md](verification.md#live-events-during-a-wide-ingest) has the measurements behind these numbers.
+
+- A concentrated backfill, the harness's `backfill` scenario, is one long queue in `bulk`, so `live` holds little more than the live events' own queues. Live events were recallable in 0.30 s at p95 in the harness, and in 0.73 s at p95 beside a 20,000-item backfill.
+- A wide ingest at a moderate rate is the slow case. At 200 events/s over 500 users and 3 sources, extraction completes about 130 items/s, so the backlog grows by about 70 items/s, spread as a few items over up to 1,500 queues, all in `live`. A round of about 1,400 queues took about 11 s, and a lone live event sent 60 s into the ingest waited 11.4 s at p95. From 1 s in, while the queues were still filling, a lone event waited 4.3 s at p95. Probes sent to two users in turn, as the harness sends them, waited 35.4 s at p95 and 43.9 s at most, because each user's queue held several of them.
+- A faster wide ingest is no better. As fast as the writers could send, 1,438 events/s, every queue held items within seconds, and probes sent as the harness sends them, from 1 s in, waited 44.1 s at p95 and 44.2 s at most. Most were found 40 to 55 s into the ingest, about when the busy queues passed 32 items and moved to `bulk`. Once the ingest stops, each queue moves back to `live` as it drains to 32 items, so the slow case should return until the backlog is gone; that part was not measured.
+
+A fix, not implemented: serve only the first item of a newly non-empty queue from `live`, and move a queue that is still non-empty after its turn to `bulk`. `live` then holds only queues whose first item has not run yet, so a live event waits behind other new arrivals rather than behind every backlogged queue, and a backlog of any size shares the `bulk` turns.
 
 ### Debounce
 

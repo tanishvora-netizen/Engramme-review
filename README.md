@@ -63,14 +63,15 @@ Run `crash` on its own, once the stack is idle. It SIGKILLs and restarts the `ap
 
 ## Verification
 
-[docs/verification.md](docs/verification.md) records full harness runs against the compose stack, a heavier crash test, and a load test at the performance floor. To run the last two, use the repo root, the running stack, and the virtual environment:
+[docs/verification.md](docs/verification.md) records full harness runs against the compose stack, a heavier crash test, a load test at the performance floor, and a final run of all three on the submitted code. To run the last two, use the repo root, the running stack, and the virtual environment:
 
 ```bash
 python scripts/crash_stress.py [seed]
 python scripts/loadtest.py --users 500 --items 200000 --concurrency 32
+python scripts/loadtest.py --users 500 --items 24000 --backfill-items 0 --rate 200 --probes-during-main
 ```
 
-Expect the load test to run for more than 20 minutes. At the sidecar's 125 ms mean latency, 20 slots extract 200,000 items in about 21 minutes.
+Expect the full load test to run for more than 20 minutes. At the sidecar's 125 ms mean latency, 20 slots extract 200,000 items in about 21 minutes. The last command takes about 4 minutes. It measures live events during a wide ingest at 200 events/s, the case in the known limitations.
 
 ## Design summary
 
@@ -108,7 +109,9 @@ A disconnect keeps the source's items and atomics. A connect sets the flag back 
 
 A dispatcher hands out 20 slots, so at most 20 sidecar calls are in flight. Work waits in three lanes. `live` holds each user and source queue with 32 items or fewer, and `bulk` holds the longer queues of a backfill. `consolidate` holds each user's ready dirty topics. Each free slot takes the next turn in the cycle `live`, `live`, `live`, `bulk`, `bulk`, `consolidate`. Queues in a lane take turns, and each queue is FIFO. A turn whose lane has nothing ready goes to the other lanes, extraction lanes first.
 
-While items wait, `live` gets at least three calls in six when it has work, and `bulk` at least two. `consolidate` gets at most one, and at least one whenever a topic is ready, so no lane starves. A live event from another source waits a few calls, never for the whole backfill.
+While items wait, `live` gets at least three calls in six when it has work, and `bulk` at least two. `consolidate` gets at most one, and at least one whenever a topic is ready, so no lane starves.
+
+A live event waits one turn for every other non-empty `live` queue, because a queue that becomes non-empty joins the back of the lane. A second event in the same queue waits a further round. So the wait grows with the number of small queues, not with the size of a backfill. A concentrated backfill, the harness's `backfill` case, is one queue in `bulk`, and live events beside it were recallable in 0.30 s at p95. A wide ingest at a moderate rate is slower. At the floor's 200 events/s across 500 users and 3 sources, extraction falls behind and about 1,400 small queues fill `live` within a minute. A lone live event then took 11.4 s at p95 to become recallable. Probes sent the way the harness's `backfill` scenario sends them, to two users in turn, took 35.4 s at p95 from 1 s into such an ingest. [Known limitations](#known-limitations) has more.
 
 A dirty topic is ready after 0.5 s without a change, or 5 s after its first change. The job skips the call when fewer than 3 atomics are visible or they already match the summary.
 
@@ -130,7 +133,7 @@ Every state change is one transaction, so a SIGKILL leaves nothing half-derived.
 
 At 100 times the floor, the service holds 20 million items. At about 160 calls/s, extracting them takes about 35 hours. Only a larger sidecar budget changes that. Beyond the sidecar, what breaks depends on what grows.
 
-- With 100 times the users at about 400 items each, the single process becomes the limit. Several app processes would claim pending items with `FOR UPDATE SKIP LOCKED`, and each job would hold one of 20 `pg_try_advisory_lock` keys during its sidecar call. Round-robin also puts a new event one turn behind every other non-empty `live` queue. At about 80 `live` calls/s, 400 such queues already take 5 s, so the `live` lane would serve the oldest item first.
+- With 100 times the users at about 400 items each, the single process becomes the limit. Several app processes would claim pending items with `FOR UPDATE SKIP LOCKED`, and each job would hold one of 20 `pg_try_advisory_lock` keys during its sidecar call. More users also mean more small `live` queues, which already delay live events at the floor, as the known limitations describe.
 - With 100 times the items per user, about 40,000 each, reads become the limit. Summary lineage would be stored at write time, because each read now rescans the user's backers once per summary. `GET /memories` would paginate in SQL, and recall would use pgvector with an HNSW index. Consolidation would wait until the user's backlog drains, because each extraction marks topics dirty again.
 
 ## Decisions
@@ -159,7 +162,8 @@ At 100 times the floor, the service holds 20 million items. At about 160 calls/s
 - `GET /memories` loads every visible memory of the user for each page, then returns one page. The cost grows with pages times memories.
 - Recall scores every visible memory of the user in Python. A full scan is fine at hundreds of memories, but not at 100 times as many.
 - Edits converge, but not at once. Until an edit is extracted, reads show the old atomics. When an atomic loses its last backer, any summary built from it is deleted in the same transaction. The topic then has no summary until the debounce ends and one `consolidate` call rebuilds it.
-- A new event for a source in the middle of a backfill waits behind that source's backlog. Each user and source has one FIFO queue, and the guarantee of a few calls holds only for an event from another source.
+- A live event can take much longer than 5 s to become recallable while a wide ingest runs at the floor's rate. Every other non-empty `live` queue takes a turn first. At 200 events/s across 500 users and 3 sources, extraction falls behind, about 1,400 queues of 32 items or fewer fill `live`, and a lone live event waited 11.4 s at p95. Probes sent like the harness's, to two users in turn, waited 35.4 s at p95, because each user's queue held several probes and a queue serves one item per round. A faster wide ingest is no better: at 1,438 events/s such probes waited 44.1 s at p95, about as long as the busy queues took to pass 32 items and move to `bulk`. A concentrated backfill does not cause this. [docs/design.md](docs/design.md#how-long-a-live-event-waits) sketches a fix, which is not implemented.
+- A new event for a source in the middle of a backfill waits behind that source's backlog, because each user and source has one FIFO queue.
 - An unexpected error in a job, such as a code bug, is retried forever with backoff, so that job never ends. After 8 such failures the job logs one warning. Separately, the engine warns once after 8 failed sidecar calls in a row across all jobs, and once when the sidecar answers again.
 - A disconnected source still uses sidecar slots. Its events are extracted so that a reconnect is instant, though no read can see the results meanwhile.
 - Under `permanent`, an item the user deleted never comes back, even when a newer version arrives.
