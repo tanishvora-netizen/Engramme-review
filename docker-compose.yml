@@ -16,6 +16,9 @@ services:
     image: postgres:16
     environment:
       POSTGRES_PASSWORD: takehome
+      # Byte-order comparison keeps ID lookups fast for every script. initdb applies it only
+      # when it creates the volume.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --lc-collate=C --lc-ctype=C.UTF-8"
     volumes:
       - db-data:/var/lib/postgresql/data
     healthcheck:

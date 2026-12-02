@@ -565,6 +565,10 @@ which is about 5,000 calls at 148/s.
 All runs used one machine with 4 vCPUs of an Intel Xeon at 2.10 GHz, 15 GiB RAM, and no swap. It
 ran Linux 6.18, Docker Engine 29.9.3, and Docker Compose v5.7.1.
 
+Every run above used a database volume created before `docker-compose.yml` set the C collation,
+and a volume keeps the collation it was created with, so these runs compared text with the
+default `en_US.utf8`.
+
 The machine's network intercepts TLS, so pip inside `docker build` could not verify PyPI. To
 build the images, I pointed the local `python:3.12-slim` tag at the official image with this
 machine's CA bundle added, and set `PIP_CERT` to that bundle. The repo's `Dockerfile` has none
