@@ -1,0 +1,68 @@
+import pytest
+
+from app.model import (
+    PERMANENT,
+    RESTORES,
+    Action,
+    Event,
+    Fact,
+    ItemState,
+    Memory,
+    atomic_id,
+    decide_event,
+    diff_facts,
+    summary_id,
+)
+
+
+def test_parse_valid_upsert_and_delete():
+    e = Event.parse({"user_id": "u1", "source_id": "gmail", "item_id": "i-1", "version": 3,
+                     "kind": "upsert", "content": "x", "occurred_at": "2026-01-01T00:00:00Z"})
+    assert e.key == ("u1", "gmail", "i-1") and e.version == 3 and e.content == "x"
+    d = Event.parse({"user_id": "u1", "source_id": "gmail", "item_id": "i-1", "version": 4, "kind": "delete"})
+    assert d.kind == "delete" and d.content is None
+
+
+@pytest.mark.parametrize("patch", [{"version": 0}, {"version": -1}, {"version": "3"}, {"version": True},
+    {"version": 1.5}, {"kind": "patch"}, {"content": None}, {"user_id": 7}, {"item_id": ""}])
+def test_parse_rejects(patch):
+    body = {"user_id": "u1", "source_id": "s", "item_id": "i", "version": 1, "kind": "upsert", "content": "x"} | patch
+    with pytest.raises(ValueError):
+        Event.parse(body)
+
+
+@pytest.mark.parametrize("current,version,policy,expected", [
+    (None, 1, PERMANENT, Action.APPLY),
+    (ItemState(3, None), 3, PERMANENT, Action.IGNORE),
+    (ItemState(3, None), 2, PERMANENT, Action.IGNORE),
+    (ItemState(3, None), 4, PERMANENT, Action.APPLY),
+    (ItemState(3, 3), 9, PERMANENT, Action.IGNORE),
+    (ItemState(3, 3), 3, RESTORES, Action.IGNORE),
+    (ItemState(3, 3), 4, RESTORES, Action.RESTORE),
+    (ItemState(0, 0), 1, RESTORES, Action.RESTORE),   # user forgot an item we never saw
+    (ItemState(0, 0), 1, PERMANENT, Action.IGNORE),
+])
+def test_decide_event_matches_reference(current, version, policy, expected):
+    assert decide_event(current, version, policy) is expected
+
+
+def test_diff_facts_by_key_and_dedupes():
+    a, b, c = Fact("ka", "t", "A."), Fact("kb", "t", "B."), Fact("kc", "t", "C.")
+    removed, added = diff_facts([a, b], [b, c, c])
+    assert removed == [a] and added == [c]
+    assert diff_facts([a], [a]) == ([], [])
+
+
+def test_ids_are_stable_and_scoped_by_user():
+    assert atomic_id("u1", "k") == atomic_id("u1", "k") != atomic_id("u2", "k")
+    assert atomic_id("u1", "k").startswith("mem_a_") and len(atomic_id("u1", "k")) == 26
+    assert summary_id("u1", "project:atlas").startswith("mem_s_")
+
+
+def test_memory_to_json_shapes():
+    atom = Memory("mem_a_1", "atomic", "project:atlas", "A.", "ka", (("gmail", "i1"),), (), (0.0,) * 64)
+    j = atom.to_json(score=0.5)
+    assert j == {"id": "mem_a_1", "kind": "atomic", "topic": "project:atlas", "text": "A.", "fact_key": "ka",
+                 "lineage": {"items": [{"source_id": "gmail", "item_id": "i1"}], "memories": []}, "score": 0.5}
+    summ = Memory("mem_s_1", "summary", "project:atlas", "Project Atlas: A.", None, (), ("mem_a_1",), (0.0,) * 64)
+    assert "fact_key" not in summ.to_json() and summ.to_json()["lineage"]["memories"] == ["mem_a_1"]
