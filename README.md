@@ -14,7 +14,7 @@ The full design is in [docs/design.md](docs/design.md). What was run and measure
 
 You need the following:
 
-- Docker with the Compose plugin. The first `docker compose up` pulls `postgres:16` and `python:3.12-slim` and installs packages from PyPI.
+- Docker with the Compose plugin. The first `docker compose up` pulls `postgres:16` and `python:3.12-slim` and installs packages from PyPI. It also creates the `db-data` volume with C collation, which Postgres sets only on a fresh volume.
 - Python 3.10 or newer for the harness, which uses only the standard library.
 - Python 3.12 or newer for the tests and the scripts, because `requirements-dev.txt` pins numpy 2.5.5, which requires it.
 - Ports 8080 and 7070 free on the host.
@@ -74,7 +74,7 @@ Expect the load test to run for more than 20 minutes. At the sidecar's 125 ms me
 
 ## Design summary
 
-Postgres is the source of truth. Every write is one transaction that commits before the service replies. Background jobs call the sidecar and commit a result only if its input has not changed since the call started.
+Postgres is the source of truth. Every write is one transaction that commits before the service replies. Background jobs call the sidecar and commit a result only if its input is unchanged.
 
 ### Data model and lineage
 
@@ -86,7 +86,7 @@ A read shows an atomic if at least one of its backers comes from a connected sou
 
 ### What a 2xx promises
 
-A 2xx means the write's transaction has committed, and Postgres's default settings flush each commit to disk. For an upsert, the 2xx means the event is stored, or ignored as a duplicate, an older version, or an event for a forgotten item. Extraction follows in the background. After a 2xx for an upstream delete, a user delete, or a disconnect, every later read is already clean. Every write is idempotent.
+A 2xx means the write's transaction has committed, and Postgres's default settings flush each commit to disk. For an upsert, the 2xx means the event is stored, or ignored as a duplicate, an older version, or an event for a forgotten item. Extraction follows in the background. After a 2xx for an upstream delete, a user delete, or a disconnect, every later read is already clean. Every write is idempotent. A malformed request, such as an ID that is not 1 to 200 characters, each `-` or `str.isalnum()`, gets a 400.
 
 ### Edits and deletes
 
@@ -102,35 +102,35 @@ A user delete purges synchronously, and a disconnect is filtered at read time by
 
 The tombstone is the item row's `forgotten_version`. It never expires.
 
-A disconnect keeps the source's items and atomics. A connect sets the flag back and marks the same topics dirty, so those atomics return at once with no extract calls. The backfill that follows replays existing versions, and the version check ignores them. The tombstone keeps a forgotten item out of the backfill. Events for a disconnected source are still extracted.
+A disconnect keeps the source's items and atomics. A connect sets the flag back and marks the same topics dirty, so those atomics return at once with no extract calls. The backfill that follows replays existing versions, and the version check ignores them. The tombstone keeps a forgotten item out. Events for a disconnected source are still extracted.
 
 ### Scheduling under the rate limit
 
 A dispatcher hands out 20 slots, so at most 20 sidecar calls are in flight. Work waits in three lanes. `live` holds each user and source queue with 32 items or fewer, and `bulk` holds the longer queues of a backfill. `consolidate` holds each user's ready dirty topics. Each free slot takes the next turn in the cycle `live`, `live`, `live`, `bulk`, `bulk`, `consolidate`. Queues in a lane take turns, and each queue is FIFO. A turn whose lane has nothing ready goes to the other lanes, extraction lanes first.
 
-So while items wait, `live` gets at least three calls in six when it has work, and `bulk` at least two. `consolidate` gets at most one, and at least one whenever a topic is ready, so no lane starves. A live event from another source waits for a few calls, never for the backfill.
+While items wait, `live` gets at least three calls in six when it has work, and `bulk` at least two. `consolidate` gets at most one, and at least one whenever a topic is ready, so no lane starves. A live event from another source waits a few calls, never for the whole backfill.
 
-A dirty topic is ready after 0.5 s without a change, or 5 s after its first change. The job skips the sidecar call when the topic's visible atomics already match its summary.
+A dirty topic is ready after 0.5 s without a change, or 5 s after its first change. The job skips the call when fewer than 3 atomics are visible or they already match the summary.
 
 ### Retries and stale results
 
-A 429, a 5xx, a connection error, a timeout, a malformed reply, or an unexpected error in the job is retried. Any other 4xx is logged and the job is dropped. A retry frees its slot, backs off from 50 ms up to 2 s with jitter, and goes to the front of its queue.
+A 429, a 5xx, a connection error, a timeout, a malformed reply, or an unexpected error in the job is retried. Any other status is logged and the job is dropped. A retry frees its slot, backs off from 50 ms up to 2 s with jitter, and goes to the front of its queue.
 
 A queued job holds a key, never a version, and reads the newest input when it starts. Its commit takes the user's lock and checks that input again. An extraction commits only if the item still waits at the version the job read. A consolidation commits only if the topic's visible atomics still equal the ones it sent. Otherwise the job discards the result and runs again. Each dirty mark takes a new number from a sequence, and a consolidation clears the dirty row only if no newer mark came.
 
 ### Crash recovery
 
-Every state change is one transaction, so a SIGKILL leaves nothing half-derived. Pending work is in the tables: the items that wait for extraction, and the `dirty_topics` rows. On start the process retries until Postgres answers, creates any missing tables, queues all pending work, and starts the dispatcher. Until then every route returns 503, `/v1/health` included. Calls that were in flight at the kill run again. They are deterministic, so they give the same memories.
+Every state change is one transaction, so a SIGKILL leaves nothing half-derived. Pending work is in the tables: the items that wait for extraction, and the `dirty_topics` rows. On start the process retries until Postgres answers, creates any missing tables, queues all pending work, and starts the dispatcher. Until then every route returns 503, `/v1/health` included. Calls in flight at the kill run again and return the same deterministic results.
 
 ### Process and storage layout
 
-`db` runs Postgres 16 on a named volume, and `memkit` runs the sidecar. Both carry `takehome.persistent=true`, so the harness kills and restarts only `app`. The app is one Python 3.12 process on asyncio. It runs an aiohttp server on port 8080, an asyncpg pool, the in-memory scheduler, and up to 20 jobs. It computes embeddings with the kit's `memkit.core.embed`.
+`db` runs Postgres 16 on a named volume, and `memkit` runs the sidecar. Both carry `takehome.persistent=true`, so the harness kills and restarts only `app`. The app is one Python 3.12 asyncio process with an aiohttp server on port 8080, an asyncpg pool, the in-memory scheduler, and up to 20 jobs.
 
 ### At 100× the data
 
-At 100 times the floor, the service holds 20 million items. At about 160 calls/s, extracting them takes about 35 hours, whatever the service does. Only a larger sidecar budget changes that. Past that limit, what breaks depends on what grows.
+At 100 times the floor, the service holds 20 million items. At about 160 calls/s, extracting them takes about 35 hours. Only a larger sidecar budget changes that. Beyond the sidecar, what breaks depends on what grows.
 
-- With 100 times the users at about 400 items each, the one process and its one core become the limit. Several app processes would claim work with `SELECT ... FOR UPDATE SKIP LOCKED` and share the 20 slots through a central counter. Round-robin also puts a new event one turn behind every other non-empty `live` queue. At about 80 `live` calls/s, 400 such queues already take 5 s, so the `live` lane would serve the oldest item first.
+- With 100 times the users at about 400 items each, the single process becomes the limit. Several app processes would claim pending items with `FOR UPDATE SKIP LOCKED`, and each job would hold one of 20 `pg_try_advisory_lock` keys during its sidecar call. Round-robin also puts a new event one turn behind every other non-empty `live` queue. At about 80 `live` calls/s, 400 such queues already take 5 s, so the `live` lane would serve the oldest item first.
 - With 100 times the items per user, about 40,000 each, reads become the limit. Summary lineage would be stored at write time, because each read now rescans the user's backers once per summary. `GET /memories` would paginate in SQL, and recall would use pgvector with an HNSW index. Consolidation would wait until the user's backlog drains, because each extraction marks topics dirty again.
 
 ## Decisions
@@ -139,7 +139,7 @@ At 100 times the floor, the service holds 20 million items. At about 160 calls/s
 | --- | --- | --- |
 | Postgres holds all state. One async Python process serves HTTP and runs the background jobs. | SQLite in the app process, or state in memory with an append-only log. | Transactions make crash safety and races simple to get right, and recovery is two queries. SQLite allows one writer. A log needs its own durability code and a replay that grows with the data. |
 | Acknowledge an event once it commits, and extract in the background. | Extract before replying. | 20 slots at the sidecar's 125 ms mean latency allow about 160 calls/s, below the 200 events/s ingest floor. |
-| Memory changes take a per-user advisory lock. A plain upsert locks only its item row. | One global writer, or a lock per atomic. | Atomics are shared between a user's items but never between users. A backfill's upserts do not wait on each other. |
+| Memory changes take a per-user advisory lock. A plain upsert locks only its item row and its `sources` row, so it can wait on a concurrent connect or disconnect of the same source. | One global writer, or a lock per atomic. | Atomics are shared between a user's items but never between users. A backfill's upserts do not wait on each other. |
 | `redelete_policy` is `permanent`. | `newer_version_restores`. | The user's explicit delete outranks an upstream edit. Otherwise a routine edit at the source would bring back what the user removed. |
 | A user delete purges the item's backers, and any atomic left without one, in the delete's transaction. | Hide forgotten items at read time and purge later. | An item has at most five facts, so the purge is small, and reads need no tombstone check. |
 | A disconnect is filtered at read time. | Purge on disconnect and extract again on connect. | Disconnect and connect each change one row and mark topics dirty, and connect makes no extract calls. Every read pays one join. |
@@ -160,7 +160,7 @@ At 100 times the floor, the service holds 20 million items. At about 160 calls/s
 - Recall scores every visible memory of the user in Python. A full scan is fine at hundreds of memories, but not at 100 times as many.
 - Edits converge, but not at once. Until an edit is extracted, reads show the old atomics. When an atomic loses its last backer, any summary built from it is deleted in the same transaction. The topic then has no summary until the debounce ends and one `consolidate` call rebuilds it.
 - A new event for a source in the middle of a backfill waits behind that source's backlog. Each user and source has one FIFO queue, and the guarantee of a few calls holds only for an event from another source.
-- An unexpected error in a job, such as a code bug, is retried forever with backoff, so that job never ends. The engine logs a warning after 8 failures in a row.
+- An unexpected error in a job, such as a code bug, is retried forever with backoff, so that job never ends. After 8 such failures the job logs one warning. Separately, the engine warns once after 8 failed sidecar calls in a row across all jobs, and once when the sidecar answers again.
 - A disconnected source still uses sidecar slots. Its events are extracted so that a reconnect is instant, though no read can see the results meanwhile.
 - Under `permanent`, an item the user deleted never comes back, even when a newer version arrives.
 - A new connection per sidecar call leaves many sockets in `TIME_WAIT` on the sidecar's side under load.
