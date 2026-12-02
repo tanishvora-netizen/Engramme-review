@@ -34,7 +34,7 @@ def test_empty_lanes_are_skipped():
     assert s.next_job(1.0) is None
 
 
-def _lanes_of(s: Scheduler, jobs: list) -> list[str]:
+def _source_or_consolidate(jobs: list) -> list[str]:
     return ["consolidate" if isinstance(j, ConsolidateJob) else j.key[1] for j in jobs]
 
 
@@ -42,8 +42,8 @@ def test_summaries_get_one_call_in_six_while_only_a_backfill_waits():
     s = Scheduler()
     for i in range(1000): s.add_item(("u1", "bulk", f"b{i}"))
     for i in range(200): s.mark_topic("u9", f"t{i}", 0.0)
-    lanes = _lanes_of(s, [s.next_job(10.0) for _ in range(600)])
-    assert lanes.count("consolidate") == 100 and lanes.count("bulk") == 500
+    picks = _source_or_consolidate([s.next_job(10.0) for _ in range(600)])
+    assert picks.count("consolidate") == 100 and picks.count("bulk") == 500
 
 
 def test_live_keeps_three_calls_in_six_beside_a_backfill():
@@ -51,9 +51,9 @@ def test_live_keeps_three_calls_in_six_beside_a_backfill():
     for i in range(1000): s.add_item(("u1", "bulk", f"b{i}"))
     for q in range(50):
         for i in range(20): s.add_item(("u2", f"live{q}", f"l{q}-{i}"))
-    lanes = _lanes_of(s, [s.next_job(0.0) for _ in range(600)])
-    live = sum(lane.startswith("live") for lane in lanes)
-    assert live == 400 and lanes.count("bulk") == 200
+    picks = _source_or_consolidate([s.next_job(0.0) for _ in range(600)])
+    live = sum(source.startswith("live") for source in picks)
+    assert live == 400 and picks.count("bulk") == 200
 
 
 def test_summaries_get_one_call_in_six_beside_live_work():
@@ -61,8 +61,8 @@ def test_summaries_get_one_call_in_six_beside_live_work():
     for q in range(50):
         for i in range(20): s.add_item(("u2", f"live{q}", f"l{q}-{i}"))
     for i in range(200): s.mark_topic("u9", f"t{i}", 0.0)
-    lanes = _lanes_of(s, [s.next_job(10.0) for _ in range(600)])
-    assert lanes.count("consolidate") == 100 and sum(lane.startswith("live") for lane in lanes) == 500
+    picks = _source_or_consolidate([s.next_job(10.0) for _ in range(600)])
+    assert picks.count("consolidate") == 100 and sum(source.startswith("live") for source in picks) == 500
 
 
 def test_only_topics_ready_every_call_consolidates():
