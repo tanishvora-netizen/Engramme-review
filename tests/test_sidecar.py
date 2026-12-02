@@ -1,9 +1,11 @@
+import contextlib
 import random
 
 import pytest
+from aiohttp import web
 
 from app.sidecar import InvalidRequestError, RetryableError, SidecarClient, backoff_delay
-from tests.helpers import admin_config
+from tests.helpers import A, B, C, admin_config, facts
 
 
 async def test_extract_and_consolidate(sidecar_url):
@@ -71,3 +73,53 @@ async def test_timeout_is_retryable(sidecar_url):
 def test_backoff_bounds():
     rng = random.Random(0)
     assert 0.025 <= backoff_delay(0, rng) <= 0.075 and backoff_delay(20, rng) <= 3.0
+
+
+@contextlib.asynccontextmanager
+async def stub_sidecar(body: bytes):
+    """A sidecar stand-in that answers every call with 200 and `body`. Yields its URL."""
+
+    async def reply(request: web.Request) -> web.Response:
+        return web.Response(body=body, content_type="application/json")
+
+    app = web.Application()
+    app.router.add_post("/v1/extract", reply)
+    app.router.add_post("/v1/consolidate", reply)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        host, port = runner.addresses[0][:2]
+        yield f"http://{host}:{port}"
+    finally:
+        await runner.cleanup()
+
+
+@pytest.mark.parametrize(
+    "call, body",
+    [
+        ("extract", b"not json"),
+        ("extract", b""),
+        ("extract", b"[]"),
+        ("extract", b"{}"),
+        ("extract", b'{"memories": "x"}'),
+        ("extract", b'{"memories": [{"fact_key": "k", "topic": "t"}]}'),
+        ("extract", b'{"memories": [{"fact_key": 1, "topic": "t", "text": "x"}]}'),
+        ("consolidate", b"not json"),
+        ("consolidate", b"{}"),
+        ("consolidate", b'{"summary": "x"}'),
+        ("consolidate", b'{"summary": {"text": null}}'),
+    ],
+)
+async def test_malformed_response_is_retryable(call, body):
+    async with stub_sidecar(body) as url:
+        c = SidecarClient(url)
+        try:
+            with pytest.raises(RetryableError):
+                if call == "extract":
+                    await c.extract("x")
+                else:
+                    await c.consolidate(facts(A, B, C))
+        finally:
+            await c.close()

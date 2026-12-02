@@ -10,10 +10,13 @@ import asyncpg
 import pytest
 
 from app.db import create_pool, ensure_schema
+from app.engine import Engine
 from app.model import PERMANENT, RESTORES
+from app.scheduler import Scheduler
+from app.sidecar import SidecarClient
 from app.store import Store
 from memkit.sidecar import DEFAULT_CONFIG
-from tests.helpers import admin_config
+from tests.helpers import admin_config, running
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "postgres://postgres:test@localhost:5433/postgres")
 
@@ -81,3 +84,14 @@ async def sidecar_url(_sidecar_process):
     """The session sidecar's URL, with config reset to the defaults before the test."""
     await admin_config(_sidecar_process, **DEFAULT_CONFIG)
     return _sidecar_process
+
+
+@pytest.fixture
+async def engine(store, sidecar_url):
+    """An Engine on the test store and sidecar, its dispatcher running as a task until teardown."""
+    sidecar = SidecarClient(sidecar_url)
+    try:
+        async with running(Engine(store, sidecar, Scheduler())) as engine:
+            yield engine
+    finally:
+        await sidecar.close()

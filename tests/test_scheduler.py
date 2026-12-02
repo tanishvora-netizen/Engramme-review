@@ -136,6 +136,19 @@ def test_requeue_front_item():
     assert s.next_job(0.0) is None
 
 
+def test_requeue_front_does_not_double_queue_an_item():
+    s = Scheduler()
+    key = ("u", "s", "i")
+    s.add_item(key)
+    job = s.next_job(0.0)
+    s.done(job)
+    s.add_item(key)                     # queued again
+    s.requeue_front(job, 0.0)           # a stray requeue of the run that already ended
+    assert s.size() == 1
+    assert s.next_job(0.0) == job
+    assert s.next_job(0.0) is None
+
+
 def test_requeue_front_topic_is_ready_at_once():
     s = Scheduler()
     s.mark_topic("u", "a", 0.0)

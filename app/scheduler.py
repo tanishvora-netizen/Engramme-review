@@ -54,7 +54,8 @@ class Scheduler:
 
     def __init__(self) -> None:
         # Each lane maps a queue's id to the queue. The lane's order is the order queues take
-        # turns in, and a queue leaves its lane when it empties.
+        # turns in, and a queue leaves its lane when it empties. live and bulk are keyed by
+        # (user_id, source_id) and hold ItemKeys; consolidate is keyed by user_id and holds topics.
         self._lanes: dict[str, OrderedDict[Any, deque]] = {
             "live": OrderedDict(),
             "bulk": OrderedDict(),
@@ -97,10 +98,13 @@ class Scheduler:
         return None
 
     def requeue_front(self, job: Job, now: float) -> None:
-        """Put a job whose call failed back at the front of its queue."""
+        """Put a job whose call failed back at the front of its queue. Call it instead of done():
+        it ends the run too."""
         if isinstance(job, ExtractJob):
             self._running_items.discard(job.key)
             self._added_while_running.discard(job.key)
+            if job.key in self._queued:  # queued again since the run ended: keep its place
+                return
             self._enqueue(job.key, front=True)
         else:
             key = (job.user_id, job.topic)
@@ -123,7 +127,11 @@ class Scheduler:
                 self._set_timer(key)
 
     def next_ready_at(self, now: float) -> float | None:
-        """The earliest time a dirty topic is ready (now, if one is already), or None."""
+        """The earliest time a dirty topic is ready, or None if no topic can become ready.
+
+        Returns `now` when a topic already waits in the consolidate lane. Timers of topics marked
+        again or running are stale; they are discarded here.
+        """
         self._wake_topics(now)
         if self._lanes["consolidate"]:
             return now

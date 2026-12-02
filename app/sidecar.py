@@ -18,7 +18,7 @@ CONNECTION_LIMIT = 64  # above the sidecar's 20 slots, so the engine's own limit
 
 
 class RetryableError(Exception):
-    """429, 503, other 5xx, connection errors and timeouts."""
+    """429, 503, other 5xx, connection errors, timeouts and malformed 200 bodies."""
 
 
 class InvalidRequestError(Exception):
@@ -41,12 +41,19 @@ class SidecarClient:
 
     async def extract(self, content: str) -> list[Fact]:
         body = await self._post("/v1/extract", {"content": content})
-        return [Fact.from_dict(m) for m in body["memories"]]
+        memories = body.get("memories")
+        if not isinstance(memories, list) or not all(_is_fact(m) for m in memories):
+            raise RetryableError(f"/v1/extract: malformed response {body!r:.200}")
+        return [Fact.from_dict(m) for m in memories]
 
     async def consolidate(self, facts: Sequence[Fact]) -> str:
         """The summary text for facts that all share one topic (at least 3 of them)."""
         body = await self._post("/v1/consolidate", {"memories": [f.to_dict() for f in facts]})
-        return body["summary"]["text"]
+        summary = body.get("summary")
+        text = summary.get("text") if isinstance(summary, dict) else None
+        if not isinstance(text, str):
+            raise RetryableError(f"/v1/consolidate: malformed response {body!r:.200}")
+        return text
 
     async def close(self) -> None:
         if self._session is not None:
@@ -54,6 +61,8 @@ class SidecarClient:
             self._session = None
 
     async def _post(self, path: str, payload: dict) -> dict:
+        """The JSON object of a 200 reply. A 200 whose body is not a JSON object is retryable:
+        the call is deterministic, so a garbled reply was a transport fault."""
         if self._session is None:
             self._session = aiohttp.ClientSession(
                 connector=aiohttp.TCPConnector(limit=CONNECTION_LIMIT), timeout=self._timeout
@@ -61,10 +70,20 @@ class SidecarClient:
         try:
             async with self._session.post(self._base_url + path, json=payload) as resp:
                 if resp.status == 200:
-                    return await resp.json()
+                    try:
+                        body = await resp.json(content_type=None)
+                    except ValueError as exc:  # not JSON, or not UTF-8
+                        raise RetryableError(f"{path}: response is not JSON: {exc}") from exc
+                    if not isinstance(body, dict):
+                        raise RetryableError(f"{path}: response is not a JSON object: {body!r:.200}")
+                    return body
                 detail = f"{path} -> {resp.status}: {await resp.text()}"
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise RetryableError(f"{path}: {exc!r}") from exc
         if resp.status == 429 or resp.status >= 500:
             raise RetryableError(detail)
         raise InvalidRequestError(detail)
+
+
+def _is_fact(m: object) -> bool:
+    return isinstance(m, dict) and all(isinstance(m.get(k), str) for k in ("fact_key", "topic", "text"))

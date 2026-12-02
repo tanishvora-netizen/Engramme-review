@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import random
+
 import aiohttp
+from harness_lib.checks import compare_user
+from harness_lib.reference import expected_state
+from harness_lib.workload import SOURCES, Workload
 from memkit import core
 
 from app.model import Event, Fact, ItemKey, Memory
@@ -75,3 +82,48 @@ async def admin_stats(url: str) -> dict:
         async with s.get(f"{url}/admin/stats") as r:
             assert r.status == 200, await r.text()
             return await r.json()
+
+
+async def admin_reset_stats(url: str) -> dict:
+    """POST /admin/stats/reset on the test sidecar. The sidecar_url fixture resets config, not stats."""
+    async with aiohttp.ClientSession() as s:
+        async with s.post(f"{url}/admin/stats/reset", json={}) as r:
+            assert r.status == 200, await r.text()
+            return await r.json()
+
+
+# --- the oracle: the harness's reference model ---------------------------------------------------
+
+
+def problems(user_id: str, live_items: dict[ItemKey, str], memories: list[Memory]) -> list[str]:
+    """What the harness would report for this user: [] when the memories match the reference."""
+    return compare_user(user_id, expected_state(live_items), [m.to_json() for m in memories])
+
+
+def make_items(seed: int, users: int, per_user: int) -> dict[ItemKey, str]:
+    """Item contents the way the harness writes them: per user, a pool of 3 topics with 5 facts each,
+    and items stating 1 to 4 of those facts among noise sentences."""
+    w = Workload(random.Random(seed), f"t{seed}")
+    items: dict[ItemKey, str] = {}
+    for n in range(users):
+        user_id = w.user_id(n)
+        pool = w.fact_pool(3, 5)
+        for _ in range(per_user):
+            items[w.new_item_key(user_id, w.rng.choice(SOURCES))] = w.content(w.pick_facts(pool))
+    return items
+
+
+def live(items: dict[ItemKey, str], user_id: str) -> dict[ItemKey, str]:
+    return {k: v for k, v in items.items() if k[0] == user_id}
+
+
+@contextlib.asynccontextmanager
+async def running(engine):
+    """Run the engine's dispatcher as a task for the duration of the block."""
+    task = asyncio.create_task(engine.run())
+    try:
+        yield engine
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
