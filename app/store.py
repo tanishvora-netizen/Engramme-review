@@ -66,6 +66,7 @@ RETURNING true
 
 # Each read below is one statement built from these pieces, so it sees one snapshot.
 
+# IS NOT FALSE, because a source with no sources row has never been disconnected.
 _LIVE = """
 live AS (
     SELECT b.fact_key, b.source_id, b.item_id
@@ -147,6 +148,7 @@ def _load_facts(raw: str) -> list[Fact]:
 
 
 async def _lock_user(conn: asyncpg.Connection, user_id: str) -> None:
+    """Take it before any item row lock, so every transaction locks in one order. _apply_facts needs it held."""
     await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", user_id)
 
 

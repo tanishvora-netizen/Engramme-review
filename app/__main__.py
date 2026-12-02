@@ -42,6 +42,7 @@ async def serve(config: Config, stop: asyncio.Event) -> None:
         await stop.wait()
     finally:
         state.ready = False
+        # Before the backend closes the pool, because the handlers still in flight use it.
         await runner.cleanup()
         if backend is not None:
             backend.cancel()

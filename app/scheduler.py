@@ -98,6 +98,7 @@ class Scheduler:
         else:
             key = (job.user_id, job.topic)
             self._running_topics.discard(key)
+            # first=-inf: the topic already sat out its debounce, so it stays ready whatever marks come next.
             self._dirty[key] = _Marks(first=-math.inf, last=now)
             self._lanes["consolidate"].setdefault(job.user_id, deque()).appendleft(job.topic)
 
@@ -165,6 +166,7 @@ class Scheduler:
         while lane:
             user_id, topic = _take_turn(lane)
             key = (user_id, topic)
+            # A topic marked again since it joined the lane is dropped here; that mark's timer adds it back.
             if self._is_ready(key, now):
                 del self._dirty[key]
                 self._running_topics.add(key)
