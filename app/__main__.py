@@ -52,7 +52,8 @@ async def serve(config: Config, stop: asyncio.Event) -> None:
 async def _run_backend(config: Config, state: AppState) -> None:
     sidecar = SidecarClient(config.memkit_url, config.max_inflight)
     try:
-        pool, engine = await _start(config, sidecar, state)
+        pool, store, engine = await _start(config, sidecar)
+        state.store, state.engine = store, engine
         try:
             dispatcher = asyncio.create_task(engine.run())
             state.ready = True
@@ -64,7 +65,7 @@ async def _run_backend(config: Config, state: AppState) -> None:
         await sidecar.close()
 
 
-async def _start(config: Config, sidecar: SidecarClient, state: AppState) -> tuple[asyncpg.Pool, Engine]:
+async def _start(config: Config, sidecar: SidecarClient) -> tuple[asyncpg.Pool, Store, Engine]:
     while True:
         pool = await create_pool(
             config.database_url, timeout_s=math.inf, max_size=config.max_inflight + POOL_HEADROOM
@@ -74,15 +75,15 @@ async def _start(config: Config, sidecar: SidecarClient, state: AppState) -> tup
             store = Store(pool, config.policy)
             engine = Engine(store, sidecar, Scheduler(), config.max_inflight)
             await engine.recover()
-        except BaseException as exc:
+        except Exception:
             pool.terminate()
-            if not isinstance(exc, Exception):
-                raise
             log.exception("startup failed; retrying in %.0f s", STARTUP_RETRY_S)
             await asyncio.sleep(STARTUP_RETRY_S)
             continue
-        state.store, state.engine = store, engine
-        return pool, engine
+        except BaseException:
+            pool.terminate()
+            raise
+        return pool, store, engine
 
 
 async def _main(config: Config) -> None:
