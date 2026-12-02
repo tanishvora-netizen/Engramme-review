@@ -136,6 +136,28 @@ def test_requeue_front_on_an_emptied_queue_puts_it_in_live():
     assert s.next_job(0.0) == ExtractJob(("u2", "gmail", "m1"))
 
 
+def test_new_item_for_a_queue_in_bulk_waits_in_bulk():
+    s = Scheduler()
+    for i in range(2): s.add_item(("u1", "gdrive", f"a{i}"))
+    assert s.next_job(0.0) == ExtractJob(("u1", "gdrive", "a0"))
+    s.add_item(("u1", "gdrive", "a2"))
+    for q in range(3): s.add_item(("u2", f"src{q}", "new"))
+    new = [ExtractJob(("u2", f"src{q}", "new")) for q in range(3)]
+    gdrive = [ExtractJob(("u1", "gdrive", f"a{i}")) for i in (1, 2)]
+    assert [s.next_job(0.0) for _ in range(5)] == [new[0], new[1], gdrive[0], gdrive[1], new[2]]
+
+
+def test_requeue_front_keeps_a_queue_in_bulk():
+    s = Scheduler()
+    for i in range(3): s.add_item(("u1", "gdrive", f"a{i}"))
+    gdrive = [ExtractJob(("u1", "gdrive", f"a{i}")) for i in range(3)]
+    assert [s.next_job(0.0) for _ in range(2)] == gdrive[:2]
+    s.requeue_front(gdrive[1], 0.0)
+    for q in range(2): s.add_item(("u2", f"src{q}", "new"))
+    new = [ExtractJob(("u2", f"src{q}", "new")) for q in range(2)]
+    assert [s.next_job(0.0) for _ in range(4)] == [new[0], gdrive[1], gdrive[2], new[1]]
+
+
 def test_live_event_overtakes_a_wide_backlog_as_it_drains():
     s = Scheduler()
     for q in range(1000):

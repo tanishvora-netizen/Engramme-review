@@ -1,6 +1,7 @@
 """Decides which sidecar call runs next. Pure bookkeeping: no I/O, no asyncio, and no clock
 (callers pass `now`). A queue gets one `live` turn when it becomes non-empty and then drains in
-`bulk`, so live events never wait a round of every backlogged queue."""
+`bulk`, so an event that starts a queue waits behind other new queues, never a round of every
+backlog. An event that joins a queue already in `bulk` waits for that queue's turns there."""
 
 from __future__ import annotations
 
@@ -38,7 +39,7 @@ class _Marks:
 class Scheduler:
     """A (user, source) queue sits in `live` until its first turn after it becomes non-empty. If it
     still holds items, it then waits at the back of `bulk` until it empties, so a backlog spread over
-    many queues shares the `bulk` turns instead of delaying live events."""
+    many queues shares the `bulk` turns instead of delaying the events that start new queues."""
 
     QUIET_S = 0.5
     MAX_WAIT_S = 5.0
