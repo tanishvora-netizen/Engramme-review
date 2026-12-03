@@ -1,0 +1,7 @@
+# The app image's build context holds only what the Dockerfile copies.
+*
+!requirements.txt
+!app
+!starter-kit/memkit
+**/__pycache__
+**/*.pyc

@@ -1,0 +1,49 @@
+# The harness's crash scenario SIGKILLs every container without the label
+# takehome.persistent=true (here only `app`), then runs `docker compose up -d`.
+services:
+  memkit:
+    build: ./starter-kit
+    # The kit's sidecar runs Python as PID 1, which ignores SIGTERM. An init process forwards
+    # it, so `docker compose stop` and `down` do not wait 10 s and then SIGKILL the sidecar.
+    init: true
+    ports:
+      - "7070:7070"
+    labels:
+      takehome.persistent: "true"
+
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: takehome
+      # Byte-order comparison keeps lookups fast for IDs in any writing system. initdb applies it
+      # only when it creates the volume.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --lc-collate=C --lc-ctype=C.UTF-8"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP: during first-time init the entrypoint runs a temporary server on the Unix
+      # socket only, which must not count as ready.
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "localhost"]
+      interval: 1s
+      timeout: 5s
+      retries: 120
+    labels:
+      takehome.persistent: "true"
+
+  app:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      DATABASE_URL: postgres://postgres:takehome@db:5432/postgres
+      MEMKIT_URL: http://memkit:7070
+    volumes:
+      - ./takehome.json:/srv/takehome.json:ro,z
+    depends_on:
+      db:
+        condition: service_healthy
+      memkit:
+        condition: service_started
+
+volumes:
+  db-data:
